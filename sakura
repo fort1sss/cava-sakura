@@ -1,0 +1,930 @@
+#!/usr/bin/env python3
+"""sakura — живий пейзаж із сакурою в терміналі, що реагує на музику (як cava).
+
+Тиша: ясна пастельна ніч — озеро з туманом, гора, торії у воді, сакура, що гойдається,
+і пелюстки, що падають. Музика: небо плавно затягує грозою — хмари, дощ, вітер, на бас-біт
+б'ють блискавки (з відображенням у воді), по воді розходяться кола. Музика стихла —
+так само плавно проясніється.
+
+Звук береться з монітора системного виходу (PipeWire / PulseAudio: parec або pw-record).
+У kitty шрифт на час роботи зменшується (kitten @ set-font-size), після виходу повертається.
+
+Клавіші:  q / Esc — вихід   пробіл — пауза   s — гроза вручну (увімк/вимк/авто)
+          b — символи ↔ блоки   + / - — вітер   r — нові дерева
+"""
+import argparse, collections, math, os, select, shutil, signal, subprocess, sys, termios, threading, time, tty
+import numpy as np
+
+__version__ = "1.0.0"
+
+RAMP = np.array(list("`.-':_,^=;><+!rc*/z?sLTv)J7(|Fi{C}fI31tlu[neoZ5Yxjya]2ESwqkP6h9d4VpOGbUAKXHm8RD#$Bg0MNWQ%&@"))
+BLOSSOM_CH = np.array(list("%&@#8*oB0QWM"))
+PETAL_CH = np.array(list("*•·*✿"))
+RIPPLE_CH = np.array(list("~oO0~"))
+PINKS = np.array([(250, 150, 196), (236, 112, 168), (252, 182, 212), (218, 84, 148),
+                  (192, 60, 126), (255, 206, 226), (244, 130, 182), (168, 46, 108)], float)
+
+
+# ═════════════ шум і дрібні помічники ═════════════
+_LAT = np.random.default_rng(7).random((258, 258))
+
+
+def noise(x, y):
+    xi = np.floor(x).astype(int); yi = np.floor(y).astype(int)
+    xf = x - xi; yf = y - yi
+    xi &= 255; yi &= 255
+    u = xf * xf * (3 - 2 * xf); v = yf * yf * (3 - 2 * yf)
+    a = _LAT[yi, xi]; b = _LAT[yi, xi + 1]; c = _LAT[yi + 1, xi]; d = _LAT[yi + 1, xi + 1]
+    return a + (b - a) * u + (c - a) * v + (a - b - c + d) * u * v
+
+
+def fbm(x, y, octaves=4):
+    s, amp, f, tot = 0.0, 0.5, 1.0, 0.0
+    for _ in range(octaves):
+        s = s + amp * noise(x * f, y * f); tot += amp; amp *= 0.5; f *= 2
+    return s / tot
+
+
+def lerp(a, b, t):
+    return a + (b - a) * np.asarray(t)[..., None]
+
+
+def smooth(a, b, x):
+    t = np.clip((x - a) / (b - a), 0, 1)
+    return t * t * (3 - 2 * t)
+
+
+def ramp3(c0, c1, c2, t):
+    t = np.clip(t, 0, 1)
+    return np.where((t < 0.5)[..., None], lerp(c0, c1, t * 2), lerp(c1, c2, t * 2 - 1))
+
+
+C = lambda *v: np.array(v, float)      # noqa: E731  колір
+
+
+# ═════════════ звук ═════════════
+class Audio(threading.Thread):
+    """Читає монітор системного виходу і рахує: гучність, смуги (бас/середина/верх), удари.
+
+    Удари — за «спектральним потоком» (наскільки енергія смуги зросла від попереднього вікна):
+    kick — бас 40–160 Гц, hat — 2–9 кГц (снейр, хай-хети). Поріг адаптивний (середнє + k·σ),
+    тому однаково працює з тихою й гучною музикою.
+    """
+    RATE, HOP, N = 44100, 512, 2048
+
+    def __init__(self, source=None):
+        super().__init__(daemon=True)
+        self.source = source
+        self.proc = None
+        self.ok = False
+        self.error = ""
+        self.lock = threading.Lock()
+        self.events = collections.deque(maxlen=64)
+        self.level = self.bass = self.mid = self.treble = 0.0
+        self.active = False                       # чи грає музика (з гістерезисом)
+        self._on = self._off = 0.0
+        self.last_data = time.monotonic()
+
+    def _cmd(self):
+        dev = self.source or "@DEFAULT_MONITOR@"
+        if shutil.which("parec"):
+            return ["parec", f"--device={dev}", "--format=s16le", f"--rate={self.RATE}", "--channels=1",
+                    "--latency-msec=15", "--raw"]
+        if shutil.which("pw-record"):
+            cmd = ["pw-record", "--rate", str(self.RATE), "--channels", "1", "--format", "s16", "--latency", "15ms"]
+            cmd += ["--target", self.source] if self.source else ["-P", "stream.capture.sink=true"]
+            return cmd + ["-"]
+        return None
+
+    def start(self):
+        cmd = self._cmd()
+        if not cmd:
+            self.error = "немає parec / pw-record (потрібен PipeWire або PulseAudio)"
+            return
+        try:
+            self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        except OSError as e:
+            self.error = str(e)
+            return
+        self.ok = True
+        super().start()
+
+    def stop(self):
+        if self.proc:
+            self.proc.terminate()
+
+    def run(self):
+        buf = np.zeros(self.N)
+        win = np.hanning(self.N)
+        freqs = np.fft.rfftfreq(self.N, 1 / self.RATE)
+        bands = {"bass": (freqs >= 40) & (freqs < 160), "mid": (freqs >= 160) & (freqs < 2000),
+                 "treble": (freqs >= 2000) & (freqs < 9000)}
+        peak = {k: 1e-6 for k in bands}
+        prev = {k: 0.0 for k in bands}
+        fmean = {"bass": 0.0, "treble": 0.0}
+        fvar = {"bass": 1e-4, "treble": 1e-4}
+        last = {"bass": 0.0, "treble": 0.0}
+        hop_t = self.HOP / self.RATE
+        need = self.HOP * 2
+        rd = self.proc.stdout
+        while True:
+            raw = rd.read(need)
+            if not raw or len(raw) < need:
+                self.ok = False
+                return
+            self.last_data = time.monotonic()
+            x = np.frombuffer(raw, "<i2").astype(float) / 32768.0
+            buf = np.roll(buf, -self.HOP); buf[-self.HOP:] = x
+            rms = math.sqrt(float(np.mean(x * x)))
+            mag = np.abs(np.fft.rfft(buf * win))
+            now = time.monotonic()
+            e = {k: math.log1p(float(np.sum(mag[m] ** 2)) * 50) for k, m in bands.items()}
+            norm = {}
+            for k in bands:
+                peak[k] = max(e[k], peak[k] * 0.9997, 1e-6)       # автопідсилення (як у cava)
+                norm[k] = min(1.0, e[k] / peak[k])
+            evs = []
+            for k, kind, gap, kk in (("bass", "kick", 0.17, 2.0), ("treble", "hat", 0.11, 2.3)):
+                flux = max(0.0, e[k] - prev[k])
+                d = flux - fmean[k]
+                fmean[k] += 0.04 * d
+                fvar[k] = 0.96 * fvar[k] + 0.04 * d * d
+                sd = math.sqrt(fvar[k])
+                if flux > fmean[k] + kk * sd and norm[k] > 0.35 and now - last[k] > gap and rms > 0.003:
+                    last[k] = now
+                    evs.append((now, kind, min(1.0, (flux - fmean[k]) / (sd * 6 + 1e-9))))
+                prev[k] = e[k]
+            # музика грає? (тиша на моніторі — це майже нулі)
+            if rms > 0.004:
+                self._on += hop_t; self._off = 0.0
+            else:
+                self._off += hop_t; self._on = 0.0
+            with self.lock:
+                self.level += (min(1.0, rms * 6) - self.level) * 0.25
+                self.bass += (norm["bass"] - self.bass) * 0.35
+                self.mid += (norm["mid"] - self.mid) * 0.3
+                self.treble += (norm["treble"] - self.treble) * 0.3
+                if self._on > 0.35:
+                    self.active = True
+                elif self._off > 2.0:
+                    self.active = False
+                self.events.extend(evs)
+
+    def snapshot(self):
+        with self.lock:
+            evs = list(self.events); self.events.clear()
+            gap = time.monotonic() - self.last_data
+            if gap > 0.5:                     # потік затих (вихід заснув) — це тиша, а не «застигла» музика
+                self.level *= 0.9; self.bass *= 0.9; self.mid *= 0.9; self.treble *= 0.9
+                if gap > 2.5:
+                    self.active = False
+            return dict(level=self.level, bass=self.bass, mid=self.mid, treble=self.treble,
+                        active=self.active, events=evs)
+
+
+class DemoAudio:
+    """Штучна «музика» для показу без звуку: 30 с грає (124 BPM), 12 с тиша."""
+    ok, error = True, ""
+
+    def __init__(self):
+        self.t0 = time.monotonic(); self.beat = -1; self.hat = -1
+
+    def start(self):
+        pass
+
+    def stop(self):
+        pass
+
+    def snapshot(self):
+        t = (time.monotonic() - self.t0) % 42
+        playing = 3 < t < 33
+        evs = []
+        if playing:
+            b = int(t * 124 / 60)
+            if b != self.beat:
+                self.beat = b
+                evs.append((time.monotonic(), "kick", 1.0 if b % 4 == 0 else 0.55))
+            h = int(t * 124 / 30)
+            if h != self.hat and h % 2:
+                self.hat = h
+                evs.append((time.monotonic(), "hat", 0.5))
+        ph = (t * 124 / 60) % 1
+        return dict(level=0.6 if playing else 0.0, bass=(1 - ph) ** 2 if playing else 0.0, mid=0.5 if playing else 0,
+                    treble=0.4 if playing else 0, active=playing, events=evs)
+
+
+# ═════════════ сцена ═════════════
+CLEAR = dict(
+    sky=(C(96, 62, 128), C(170, 120, 176), C(236, 196, 222)), sky_light=40, cloud_soft=28,
+    hill=(C(128, 98, 160), C(96, 70, 132)), mount=(C(186, 164, 222), C(118, 96, 168)),
+    snow=(C(252, 246, 255), C(214, 200, 240)), shore=(C(78, 38, 78), C(40, 18, 44)),
+    water=(C(196, 160, 210), C(120, 84, 146)), refl=0.5, mist=110, lines=0.24,
+    canopy=(C(142, 40, 96), C(214, 92, 150), C(250, 178, 210)), gap=C(70, 28, 56), speck=C(255, 222, 236),
+    trunk=C(46, 20, 36), torii=C(226, 46, 44), torii_refl=C(176, 34, 52), blossom=1.0)
+STORM = dict(
+    sky=(C(22, 20, 36), C(48, 44, 70), C(92, 84, 118)), sky_light=10, cloud_soft=12,
+    hill=(C(54, 50, 78), C(38, 34, 58)), mount=(C(92, 86, 124), C(52, 46, 78)),
+    snow=(C(168, 168, 196), C(110, 108, 142)), shore=(C(30, 20, 36), C(14, 10, 20)),
+    water=(C(58, 56, 84), C(22, 20, 36)), refl=0.42, mist=14, lines=0.4,
+    canopy=(C(78, 26, 62), C(130, 56, 98), C(176, 110, 146)), gap=C(30, 14, 28), speck=C(200, 170, 196),
+    trunk=C(24, 12, 22), torii=C(168, 32, 38), torii_refl=C(104, 22, 34), blossom=0.62)
+
+
+class Scene:
+    """Координати: py 0..1 згори донизу, px — у висотах кадру, 0 = центр."""
+
+    def __init__(self, gw, gh, asp, seed):
+        self.gw, self.gh, self.asp = gw, gh, asp
+        self.hp = gh * asp
+        self.ar = gw / self.hp
+        self.e = self.ar / 2
+        self.hz = 0.57
+        self.hzr = int(round(self.hz * gh))
+        X, Y = np.meshgrid(np.arange(gw) + 0.5, np.arange(gh) + 0.5)
+        self.px = X / self.hp - self.e
+        self.py = Y / gh
+        self.rows = np.arange(gh)
+        self.tex = np.random.default_rng(3).random((gh, gw))
+        self.rng = np.random.default_rng(seed + 7)
+        self.tcx = min(0.36, self.e - 0.45)
+        self.build_torii()
+        self.clear = self.build_look(CLEAR)
+        self.storm = self.build_look(STORM)
+        self.build_clouds()
+        self.build_trees(np.random.default_rng(seed))
+        self.build_petals(np.random.default_rng(seed + 1))
+        self.ripples = []                          # [x_cell, y_row, t0, сила]
+        self.bolts = []                            # [точки, t0, сила, x удару, удар у воду?]
+        self.rain = np.zeros((0, 3))               # x, y (клітинки), швидкість
+        self.flash = 0.0
+
+    def to_cell(self, px, py):
+        return (px + self.e) * self.hp, py * self.gh
+
+    # ── усе нерухоме для одного «вигляду» (ясно / гроза)
+    def build_look(self, P):
+        px, py, hz, e = self.px, self.py, self.hz, self.e
+        L = {}
+        t = np.clip(py / hz, 0, 1)
+        img = ramp3(*P["sky"], t ** 0.9)
+        img += (smooth(0.5, 0.75, fbm(px * 3 + 11, py * 9, 5)) * P["cloud_soft"])[..., None] * C(1, 0.9, 1)
+        d2 = (px - 0.02) ** 2 * 0.6 + (py - 0.34) ** 2
+        img += (np.exp(-d2 / 0.02) * P["sky_light"])[..., None] * C(1, 0.92, 0.96)
+        sky = np.ones(px.shape, bool)
+        for cx, top, k in ((-0.62, 0.40, 0.5), (0.66, 0.42, 0.55), (-1.15, 0.36, 0.45), (1.2, 0.38, 0.5)):
+            h = top + k * np.abs(px - cx) ** 1.3 + 0.012 * (fbm(px * 10 + cx, 4) - 0.5)
+            m = (py > h) & (py < hz)
+            img[m] = lerp(*P["hill"], smooth(top, hz, py))[m]; sky &= ~m
+        px0, py0 = 0.0, 0.2
+        mtop = py0 + 0.5 * np.abs(px - px0) ** 1.08 + 0.01 * (fbm(px * 16, 0.5) - 0.5)
+        m = (py > mtop) & (py < hz)
+        g = smooth(py0, hz, py)
+        mcol = lerp(*P["mount"], g)
+        snowline = py0 + 0.085 + 0.06 * (fbm(px * 40, py * 4 + 2, 3) - 0.5) + 0.03 * fbm(px * 9, 1.3)
+        mcol = np.where((py < snowline)[..., None], lerp(*P["snow"], g * 3), mcol)
+        mcol = np.where((px < px0)[..., None], mcol * 0.86, mcol)
+        img[m] = mcol[m]; sky &= ~m
+        side = smooth(0.25, 0.95, np.abs(px) / e)
+        shore = hz - 0.01 - (0.02 + 0.12 * side) * fbm(px * 22, 3.1, 3) ** 1.4
+        s = (py > shore) & (py < hz)
+        img[s] = lerp(*P["shore"], smooth(shore, hz, py))[s]; sky &= ~s
+        L["above"] = np.clip(img, 0, 255)
+        self.skymask = sky & (py < hz)
+        self.mountmask = m
+        gh, hzr = self.gh, self.hzr
+        rows = self.rows
+        src = np.clip(2 * hzr - rows - 1, 0, hzr - 1)
+        depth = np.clip((rows - hzr) / max(1, gh - hzr), 0, 1)[:, None]
+        tint = lerp(*P["water"], depth * np.ones((1, self.gw)))
+        water = L["above"][src] * P["refl"] + tint * (1 - P["refl"])
+        glow = (np.exp(-((px + 0.2) ** 2 / 0.09 + (py - hz - 0.12) ** 2 / 0.006))
+                + 0.6 * np.exp(-((px - 0.05) ** 2 / 0.25 + (py - hz - 0.04) ** 2 / 0.002)))
+        water += (np.clip(glow, 0, 1) * P["mist"])[..., None] * C(1, 0.93, 1)
+        water *= (1 - P["lines"] / 2 + P["lines"] * fbm(px * 2, py * 90, 2))[..., None]
+        L["water"] = np.where((rows >= hzr)[:, None, None], np.clip(water, 0, 255), 0)
+        L["mist"] = np.clip(glow, 0, 1) * (P["mist"] / 110)
+        # крона
+        cn = fbm(px * 6 + 5, py * 8, 5)
+        top = smooth(0.34, 0.06, py) * (0.75 + 0.25 * smooth(0.0, 0.6, np.abs(px) / e))
+        sides = smooth(e - 0.55, e - 0.05, np.abs(px)) * smooth(0.66, 0.3, py)
+        drape = 0.1 * np.sin(px * 7 + 1.3) * smooth(0.4, 0.1, py)
+        f = cn * 0.95 + np.maximum(top, sides) * 0.9 + drape - 0.78
+        self.cmask = (f > 0) & (np.maximum(top, sides) > 0.08)
+        shade = smooth(0.0, 0.22, f)
+        col = ramp3(*P["canopy"], 0.25 + 0.75 * fbm(px * 14 + 9, py * 14, 3) * (1.1 - 0.5 * shade))
+        col = np.where(((cn < 0.38) & (f < 0.25))[..., None], P["gap"], col)
+        col = np.where((self.tex > 0.93)[..., None], P["speck"], col)
+        L["canopy"] = col
+        for k in ("trunk", "torii", "torii_refl", "blossom"):
+            L[k] = P[k]
+        return L
+
+    def build_clouds(self):
+        """Грозові хмари: широка текстура, яку повільно прокручуємо вбік."""
+        W = self.gw * 2
+        X, Y = np.meshgrid(np.arange(W) + 0.5, np.arange(self.gh) + 0.5)
+        cx, cy = X / self.hp, Y / self.gh
+        k = fbm(cx * 1.4, cy * 3.2, 5) * 0.75 + fbm(cx * 4 + 7, cy * 9, 3) * 0.25
+        k -= 0.35 * smooth(0.15, self.hz, cy)                 # ближче до горизонту — тонші
+        # безшовно по горизонталі: зводимо краї
+        w = np.linspace(0, 1, W)[None, :]
+        k = k * (1 - w) + np.roll(k, W // 2, axis=1) * w
+        self.cloud = k
+        self.cloud_lit = fbm(cx * 6 + 3, cy * 12, 3)          # світліші «верхівки»
+
+    # ── торії
+    def torii_mask(self, px, py):
+        cx, base = self.tcx, self.hz + 0.17
+        hw, top = 0.15, 0.36
+        ax = np.abs(px - cx)
+        kas_len, kas_h = hw * 1.42, 0.032
+        kas_top = top - 0.035 * (ax / kas_len) ** 3
+        kasagi = (ax < kas_len - 0.01 * (py - kas_top) / kas_h) & (py > kas_top) & (py < top + kas_h)
+        dark = kasagi & (py < kas_top + 0.011)
+        sh = top + kas_h
+        shimaki = (ax < hw * 1.24) & (py >= sh) & (py < sh + 0.018)
+        nuki_y = top + 0.105
+        nuki = (ax < hw * 1.14) & (py > nuki_y) & (py < nuki_y + 0.022)
+        gaku = (ax < 0.026) & (py >= sh + 0.018) & (py <= nuki_y)
+        plaque = (ax < 0.017) & (py > sh + 0.03) & (py < nuki_y - 0.012)
+        pw = 0.024 + 0.008 * np.clip((py - top) / (base - top), 0, 1)
+        pillars = (np.abs(ax - hw * 0.8) < pw) & (py > sh) & (py < base)
+        return pillars | kasagi | shimaki | nuki | gaku, dark | plaque, base
+
+    def build_torii(self):
+        m, dark, base = self.torii_mask(self.px, self.py)
+        self.torii, self.torii_dark, self.torii_base = m, dark, base
+        rm, _, _ = self.torii_mask(self.px, 2 * base - self.py)
+        self.torii_refl = rm & (self.py > base)
+
+    # ── стовбури й гілки; цвіт по краях крони — хмари точок
+    def build_trees(self, rng):
+        pts, tips = [], []
+
+        def curve(p0, p1, w0, w1, wobble):
+            (x0, y0), (x1, y1) = p0, p1
+            L = math.hypot(x1 - x0, y1 - y0)
+            n = max(4, int(L / 0.005))
+            nx, ny = -(y1 - y0) / L, (x1 - x0) / L
+            bend = rng.normal(0, wobble) * L
+            ph = rng.random() * 6
+            return [(x0 + (x1 - x0) * s + nx * (bend * math.sin(math.pi * s) + 0.004 * math.sin(s * 9 + ph)),
+                     y0 + (y1 - y0) * s + ny * (bend * math.sin(math.pi * s) + 0.004 * math.sin(s * 9 + ph)),
+                     w0 + (w1 - w0) * s) for s in (i / n for i in range(n + 1))]
+
+        def bezier(p0, c, p1, w0, w1):
+            L = math.hypot(p1[0] - p0[0], p1[1] - p0[1]) + math.hypot(c[0] - p0[0], c[1] - p0[1])
+            n = max(6, int(L / 0.005))
+            ph = rng.random() * 6
+            out = []
+            for i in range(n + 1):
+                s = i / n
+                x = (1 - s) ** 2 * p0[0] + 2 * (1 - s) * s * c[0] + s * s * p1[0]
+                y = (1 - s) ** 2 * p0[1] + 2 * (1 - s) * s * c[1] + s * s * p1[1] + 0.004 * math.sin(s * 11 + ph)
+                out.append((x, y, w0 + (w1 - w0) * s))
+            return out
+
+        def twigs(path, depth):
+            for i in range(len(path) // 3, len(path), max(2, 6 - depth * 2)):
+                x, y, w = path[i]
+                if y > 0.42:
+                    continue
+                j = min(i + 1, len(path) - 1)
+                dx, dy = path[j][0] - path[j - 1][0], path[j][1] - path[j - 1][1]
+                a = math.atan2(dx, -dy) + rng.choice((-1, 1)) * rng.uniform(0.5, 1.3)
+                a = max(-2.4, min(2.4, a))
+                L = rng.uniform(0.04, 0.1) * (0.8 ** depth)
+                end = (x + math.sin(a) * L, y - math.cos(a) * L)
+                tw = curve((x, y), end, w * 0.55, w * 0.3, 0.3)
+                pts.extend(tw)
+                if end[1] < 0.45:
+                    tips.append((end[0], end[1], 1.0))
+                if depth < 2 and rng.random() < 0.5:
+                    twigs(tw, depth + 1)
+            x, y, _ = path[-1]
+            if y < 0.45:
+                tips.append((x, y, 1.4))
+
+        def tree(base, fork, targets, w):
+            pts.extend(curve(base, fork, w, w * 0.6, 0.2))
+            for tx, ty in targets:
+                tx += rng.normal(0, 0.03); ty += rng.normal(0, 0.02)
+                c = (fork[0] + (tx - fork[0]) * 0.25, min(ty, fork[1]) - 0.02)   # спершу вгору, потім уздовж крони
+                limb = bezier(fork, c, (tx, ty), w * 0.55, w * 0.12)
+                pts.extend(limb)
+                twigs(limb, 0)
+
+        e = self.e
+        tree((-e + 0.05, 1.04), (-e + 0.16, 0.5),
+             [(-e + 0.02, 0.2), (-e + 0.22, 0.04), (-e + 0.45, 0.12), (-0.3, 0.2), (-0.1, 0.1), (-e + 0.3, 0.32)], 0.05)
+        tree((e - 0.05, 1.04), (e - 0.15, 0.48),
+             [(e - 0.01, 0.26), (e - 0.22, 0.04), (e - 0.45, 0.14), (0.28, 0.06), (0.08, 0.16), (e - 0.3, 0.3)], 0.048)
+        P = np.array(pts)
+        self.bx, self.by, self.bw = P[:, 0], P[:, 1], P[:, 2]
+        T = np.array(tips)
+        per = max(6, int(self.gw * self.gh / 1500))
+        idx = np.repeat(np.arange(len(T)), (T[:, 2] * per).astype(int))
+        sig = 0.026
+        self.fx = T[idx, 0] + rng.normal(0, sig * 1.4, len(idx))
+        self.fy = T[idx, 1] + rng.normal(0, sig * 0.9, len(idx))
+        ci = rng.integers(0, len(PINKS), len(idx))
+        self.fcol = np.clip(PINKS[ci] * rng.uniform(0.72, 1.05, len(idx))[:, None], 0, 255)
+        order = np.argsort(self.fcol.sum(1))
+        self.fx, self.fy, self.fcol = self.fx[order], self.fy[order], self.fcol[order]
+        self.fph = rng.uniform(0, 6.28, len(idx))
+        self.fch = BLOSSOM_CH[rng.integers(0, len(BLOSSOM_CH), len(idx))]
+
+    def build_petals(self, rng):
+        n = max(30, int(self.gw * self.gh / 160))
+        self.prng = rng
+        self.ppx = np.zeros(n); self.ppy = np.zeros(n)
+        self.pvy = np.zeros(n); self.pph = np.zeros(n); self.pland = np.zeros(n)
+        self.respawn(np.arange(n), anywhere=True)
+        self.pcol = PINKS[rng.integers(0, len(PINKS), n)] * 0.6 + 255 * 0.4
+        self.pch = PETAL_CH[rng.integers(0, len(PETAL_CH), n)]
+
+    def respawn(self, i, anywhere=False):
+        rng = self.prng
+        if rng.random() < 0.5 or not len(self.fx):
+            self.ppx[i] = rng.uniform(-self.e, self.e, len(i))
+            self.ppy[i] = rng.uniform(0, 1, len(i)) if anywhere else rng.uniform(0.02, 0.3, len(i))
+        else:
+            k = rng.integers(0, len(self.fx), len(i))
+            self.ppx[i] = self.fx[k]
+            self.ppy[i] = rng.uniform(0, 1, len(i)) if anywhere else self.fy[k]
+        self.pvy[i] = rng.uniform(0.03, 0.08, len(i))
+        self.pph[i] = rng.uniform(0, 6.28, len(i))
+        self.pland[i] = rng.uniform(self.hz + 0.02, 1.0, len(i))
+
+    def sway(self, py, t, wind, phase=0.0):
+        return wind * 0.01 * np.sin(t * 0.9 + py * 2.5 + phase) * np.clip(1.02 - py, 0, 1) ** 1.6
+
+    # ── події музики
+    def add_ripple(self, t, strength, x=None, y=None):
+        if x is None:
+            x = self.rng.uniform(0.04, 0.96) * self.gw
+            y = self.hzr + 2 + self.rng.uniform(0, 1) ** 0.8 * (self.gh - self.hzr - 3)
+        self.ripples.append([x, y, t, strength])
+        if len(self.ripples) > 40:
+            self.ripples.pop(0)
+
+    def add_bolt(self, t, strength):
+        """Блискавка: ламана від хмар донизу з відгалуженнями; удар — у гору, берег або воду."""
+        rng = self.rng
+        gw, gh = self.gw, self.gh
+        x = (0.5 + rng.normal(0, 0.18)) * gw
+        x = min(gw * 0.9, max(gw * 0.1, x))
+        y = rng.uniform(0.05, 0.15) * gh
+        end_y = (self.hz + rng.uniform(-0.12, 0.08)) * gh
+        main, branches = [], []
+        step_y = max(1.0, gh / 60)
+        while y < end_y:
+            main.append((x, y))
+            y += step_y * rng.uniform(0.6, 1.4)
+            x += rng.normal(0, step_y * self.asp * 0.9)
+            if rng.random() < 0.08 and y < end_y * 0.8:
+                bx, by, n = x, y, rng.integers(4, 12)
+                br = []
+                for _ in range(n):
+                    br.append((bx, by))
+                    by += step_y * rng.uniform(0.5, 1.2)
+                    bx += rng.normal(rng.choice((-1, 1)) * step_y * self.asp * 0.8, step_y * self.asp * 0.6)
+                branches.append(br)
+        main.append((x, end_y))
+        hits_water = end_y > self.hzr
+        self.bolts.append([main, branches, t, strength, x, hits_water])
+        if hits_water:
+            self.add_ripple(t, 1.0, x, end_y + 1)
+
+    # ── кадр
+    def frame(self, t, dt, wind, st, au):
+        """st — 0..1 гроза (уже згладжена), au — стан звуку."""
+        gw, gh, hzr, rows = self.gw, self.gh, self.hzr, self.rows
+        cl, sm = self.clear, self.storm
+        mix = lambda a, b: a + (b - a) * st if 0 < st < 1 else (b if st >= 1 else a)   # noqa: E731
+        lvl, bass = au["level"], au["bass"]
+        gl = np.full((gh, gw), "")                         # символи поверх «рампи»
+        img = mix(cl["above"], sm["above"]).copy()
+
+        # хмари накочуються з ростом грози
+        if st > 0.01:
+            off = int(t * (1.5 + 2.5 * lvl) * self.asp) % (gw * 2)
+            idx = (np.arange(gw) + off) % (gw * 2)
+            ck = self.cloud[:, idx]
+            thr = 0.72 - 0.6 * st
+            a = smooth(thr, thr + 0.14, ck) * (rows < hzr)[:, None]
+            a *= np.where(self.skymask, 1.0, np.where(self.mountmask, 0.75, 0.35))
+            lit = self.cloud_lit[:, idx]
+            edge = 1 - smooth(thr + 0.05, thr + 0.3, ck)          # краї хмар світліші, серцевина темна
+            ccol = lerp(C(26, 24, 40), C(70, 66, 96), lit) + (edge * 50)[..., None] * C(1, 1, 1.2)
+            ccol += (bass * 30 * st) * C(0.8, 0.7, 1.0)          # бас «гуде» в хмарах
+            img = img + (ccol - img) * (a * 0.92)[..., None]
+            self.cloud_alpha = a
+        else:
+            self.cloud_alpha = None
+
+        # блискавки (за хмарами — світло, сама блискавка — поверх неба, за деревами)
+        self.flash = 0.0
+        alive = []
+        for b in self.bolts:
+            age = t - b[2]
+            if age > 0.6:
+                continue
+            alive.append(b)
+            env = b[3] * max(0.0, 1 - age / 0.6) * (0.55 + 0.45 * math.cos(age * 38) ** 2)
+            self.flash = max(self.flash, env)
+            col = C(236, 238, 255) * (0.6 + 0.4 * env)
+            for path, w in [(b[0], 2)] + [(br, 1) for br in b[1]]:
+                self.draw_path(img, gl, path, col, w, glyph=True)
+        self.bolts = alive
+        if self.flash > 0:
+            fl = self.flash
+            sky = (rows < hzr)[:, None]
+            boost = np.where(sky, 120, 0) * fl
+            if self.cloud_alpha is not None:
+                boost = boost + self.cloud_alpha * 120 * fl
+            img = img + boost[..., None] * C(0.85, 0.85, 1.0)
+
+        # вода: брижі (сильніші в грозу й на басі)
+        k = np.clip((rows - hzr) / max(1, gh - hzr), 0, 1)
+        amp = 1 + st * (1.2 + 2.0 * bass)
+        shift = np.round(amp * ((0.4 + 2.0 * k) * np.sin(rows * 0.6 + t * (2.1 + 2 * st))
+                                + (0.3 + 1.0 * k) * np.sin(rows * 1.7 - t * (3.2 + 3 * st)))).astype(int)
+        cols = (np.arange(gw)[None, :] + shift[:, None]) % gw
+        wrows = rows >= hzr
+        img[wrows] = mix(cl["water"], sm["water"])[rows[:, None], cols][wrows]
+        if self.flash > 0:                                 # спалах і в воді
+            img[wrows] += self.flash * 70 * C(0.85, 0.85, 1.0)
+            for b in self.bolts:                           # відображення блискавки
+                env = b[3] * max(0.0, 1 - (t - b[2]) / 0.6)
+                refl = [(x + shift[min(gh - 1, int(2 * hzr - y))] , 2 * hzr - y) for x, y in b[0] if 2 * hzr - y < gh]
+                self.draw_path(img, gl, refl, C(200, 200, 240) * (0.4 + 0.4 * env), 0, glyph=False)
+        mist = cl["mist"] * (1 - st)
+        if mist.max() > 0.05:
+            sp = noise(np.arange(gw)[None, :] * 0.25 + t * 0.5, rows[:, None] * 1.3 + t * 1.1) > 0.66
+            glint = sp & (mist > 0.25) & wrows[:, None]
+            img[glint] = img[glint] * 0.5 + C(255, 240, 250) * 0.5
+
+        # кола на воді
+        self.draw_ripples(img, gl, t)
+
+        # торії у воді
+        refl = self.torii_refl[rows[:, None], cols]
+        img[refl] = img[refl] * 0.4 + mix(cl["torii_refl"], sm["torii_refl"]) * 0.6
+
+        # вітер: база (клавіші) + гроза + гучність
+        w = wind * (1 + st * (1.2 + 2.2 * lvl))
+        self.stamp(img, self.bx + self.sway(self.by, t, w), self.by, self.bw, mix(cl["trunk"], sm["trunk"]))
+        sh = np.round(self.sway(rows / gh, t, w) * self.hp).astype(int)
+        ccols = (np.arange(gw)[None, :] - sh[:, None]) % gw
+        cm = self.cmask[rows[:, None], ccols]
+        img[cm] = mix(cl["canopy"], sm["canopy"])[rows[:, None], ccols][cm]
+        fx = self.fx + self.sway(self.fy, t, w) + 0.0022 * (1 + 2 * st) * np.sin(t * (2.7 + 3 * st) + self.fph)
+        cx, cy = self.to_cell(fx, self.fy)
+        cx = cx.astype(int); cy = cy.astype(int)
+        ok = (cx >= 0) & (cx < gw) & (cy >= 0) & (cy < gh)
+        img[cy[ok], cx[ok]] = self.fcol[ok] * (cl["blossom"] + (sm["blossom"] - cl["blossom"]) * st)
+        bl = cm.copy(); bl[cy[ok], cx[ok]] = True
+        blch = np.where(cm, BLOSSOM_CH[(self.tex * len(BLOSSOM_CH)).astype(int)], "")
+        blch[cy[ok], cx[ok]] = self.fch[ok]
+        gl = np.where(bl & (gl == ""), blch, gl)
+        if self.flash > 0:                                 # спалах підсвічує крону
+            img[bl] += self.flash * 40
+
+        # торії — на передньому плані
+        tcol = mix(cl["torii"], sm["torii"]) * (1 + 0.5 * self.flash)
+        img[self.torii] = np.where(self.torii_dark[self.torii][:, None], [[44, 18, 24]], tcol[None, :])
+        img[self.torii & (self.px < self.tcx - 0.1)] *= 0.84
+        gl[self.torii] = ""
+
+        # пелюстки (вітер у грозу зриває їх швидше)
+        self.ppy += self.pvy * dt * (1 + 1.5 * st)
+        self.ppx += (w * 0.025 + 0.03 * np.sin(t * 1.6 + self.pph)) * dt * (1 + 2 * st)
+        gone = (self.ppy > self.pland) | (self.ppx < -self.e - 0.05) | (self.ppx > self.e + 0.05)
+        if gone.any():
+            self.respawn(np.nonzero(gone)[0])
+        px, py = self.to_cell(self.ppx, self.ppy)
+        px = px.astype(int); py = py.astype(int)
+        okp = (px >= 0) & (px < gw) & (py >= 0) & (py < gh)
+        img[py[okp], px[okp]] = self.pcol[okp] * (1 - 0.3 * st)
+        gl[py[okp], px[okp]] = self.pch[okp]
+
+        # дощ
+        self.update_rain(t, dt, st, lvl, au["treble"], w)
+        if len(self.rain):
+            rx = self.rain[:, 0].astype(int); ry = self.rain[:, 1].astype(int)
+            okr = (rx >= 0) & (rx < gw) & (ry >= 0) & (ry < gh)
+            rc = C(150, 156, 196) * (0.8 + 0.5 * au["treble"]) + self.flash * 80
+            img[ry[okr], rx[okr]] = img[ry[okr], rx[okr]] * 0.35 + np.clip(rc, 0, 255) * 0.65
+            gl[ry[okr], rx[okr]] = "/" if w > 1.2 else "|"
+        return np.clip(img, 0, 255), gl
+
+    def update_rain(self, t, dt, st, lvl, treble, w):
+        gw, gh = self.gw, self.gh
+        want = int(gw * gh / 40 * st * (0.35 + 0.65 * lvl))
+        r = self.rain
+        if len(r):
+            r[:, 1] += r[:, 2] * dt
+            r[:, 0] += r[:, 2] * dt * 0.25 * min(2.0, w - 1) * self.asp
+            land = r[:, 1] > gh
+            # капля, що впала у воду, інколи лишає маленьке коло
+            if st > 0.3 and land.any() and self.rng.random() < 0.3 * st:
+                x = float(r[land][0, 0]) % gw
+                self.add_ripple(t, 0.25, x,
+                                self.hzr + 2 + self.rng.uniform(0, 1) * (gh - self.hzr - 3))
+            r = r[~land & (r[:, 0] > -5) & (r[:, 0] < gw + 5)]
+        if len(r) < want:
+            n = want - len(r)
+            new = np.column_stack([self.rng.uniform(-gw * 0.1, gw, n), self.rng.uniform(-gh * 0.2, gh * 0.2 if not len(r) else 0, n),
+                                   self.rng.uniform(1.6, 2.4, n) * gh * (1 + 0.5 * treble)])
+            r = np.vstack([r, new]) if len(r) else new
+        elif len(r) > want:
+            r = r[:want]
+        self.rain = r
+
+    def draw_ripples(self, img, gl, t):
+        alive = []
+        for rp in self.ripples:
+            x0, y0, t0, s = rp
+            age = t - t0
+            life = 1.2 + 1.2 * s
+            if age > life or age < 0:
+                continue
+            alive.append(rp)
+            depth = (y0 - self.hzr) / max(1, self.gh - self.hzr)
+            persp = 0.35 + 0.65 * depth                    # ближче до горизонту — менші
+            r = (0.015 + 0.22 * s * (age / life) ** 0.6) * persp
+            rx = r * self.hp
+            ry = max(0.6, r * self.gh * 0.28)
+            a = (1 - age / life) ** 1.3 * (0.5 + 0.5 * s)
+            x1, x2 = int(max(0, x0 - rx - 2)), int(min(self.gw, x0 + rx + 3))
+            y1, y2 = int(max(self.hzr, y0 - ry - 2)), int(min(self.gh, y0 + ry + 3))
+            if x1 >= x2 or y1 >= y2:
+                continue
+            X, Y = np.meshgrid(np.arange(x1, x2) + 0.5, np.arange(y1, y2) + 0.5)
+            d = np.sqrt(((X - x0) / max(rx, 0.5)) ** 2 + ((Y - y0) / ry) ** 2)
+            band = max(0.08, 1.3 / max(rx, 1))
+            for rr, aa in ((1.0, a), (0.62, a * 0.55 * s)):          # сильний удар — подвійне коло
+                ring = np.abs(d - rr) < band
+                if not ring.any():
+                    continue
+                sub = img[y1:y2, x1:x2]
+                sub[ring] = sub[ring] + (C(255, 238, 250) - sub[ring]) * min(1.0, aa * 0.85)
+                gsub = gl[y1:y2, x1:x2]
+                gsub[ring] = RIPPLE_CH[min(len(RIPPLE_CH) - 1, int(aa * 5))]
+        self.ripples = alive
+
+    def draw_path(self, img, gl, pts, col, width, glyph):
+        """Ламана лінія (блискавка): клітинки вздовж відрізків, із легким сяйвом навколо."""
+        gw, gh = self.gw, self.gh
+        for (xa, ya), (xb, yb) in zip(pts, pts[1:]):
+            n = int(max(abs(xb - xa), abs(yb - ya) * self.asp)) + 1
+            xs = np.linspace(xa, xb, n).astype(int); ys = np.linspace(ya, yb, n).astype(int)
+            for ox in range(-width - 1, width + 2):
+                xx = xs + ox
+                ok = (xx >= 0) & (xx < gw) & (ys >= 0) & (ys < gh)
+                if abs(ox) > width:                        # сяйво
+                    img[ys[ok], xx[ok]] = img[ys[ok], xx[ok]] * 0.6 + col * 0.4 * 0.7
+                else:
+                    img[ys[ok], xx[ok]] = col
+                    if glyph:
+                        gl[ys[ok], xx[ok]] = "#" if width else "+"
+
+    def stamp(self, img, x, y, w, col):
+        cx, cy = self.to_cell(x, y)
+        rx = np.maximum(w * self.hp, 0.5)
+        rr = np.ceil(rx).astype(int)
+        for r in np.unique(rr):
+            sel = rr == r
+            ry = int(math.ceil(r / self.asp))
+            ox, oy = np.meshgrid(np.arange(-r, r + 1), np.arange(-ry, ry + 1))
+            inside = (ox / max(r, 0.5)) ** 2 + (oy / max(r / self.asp, 0.5)) ** 2 <= 1.05
+            ox, oy = ox[inside], oy[inside]
+            X = (cx[sel][:, None] + ox[None, :]).astype(int).ravel()
+            Y = (cy[sel][:, None] + oy[None, :]).astype(int).ravel()
+            ok = (X >= 0) & (X < self.gw) & (Y >= 0) & (Y < self.gh)
+            shade = 1 + 0.4 * np.tile(ox > 0, sel.sum())[ok]
+            img[Y[ok], X[ok]] = np.clip(col[None, :] * shade[:, None], 0, 255)
+
+
+# ═════════════ погода: музика → гроза ═════════════
+class Weather:
+    """Плавний перехід: гроза набирає силу ~4 с після початку музики і відходить ~6 с після тиші.
+
+    Удари: kick → коло на воді (сила = сила удару); сильний kick (рідко, з паузою) → блискавка;
+    hat → маленькі кола. Блискавки лише коли гроза вже набрала силу.
+    """
+
+    def __init__(self):
+        self.s = 0.0
+        self.force = None              # None — авто, True/False — вручну (клавіша s)
+        self.last_bolt = -10.0
+        self.next_gap = 1.5
+        self.kick_avg = 0.5
+        self.rng = np.random.default_rng()
+
+    def update(self, dt, au, scene, t):
+        target = 1.0 if (au["active"] if self.force is None else self.force) else 0.0
+        rate = 1 / 4.0 if target > self.s else 1 / 6.0
+        self.s += max(-rate * dt, min(rate * dt, target - self.s))
+        st = self.s * self.s * (3 - 2 * self.s)          # плавний початок і кінець
+        if st < 0.05:
+            return st
+        for _, kind, strength in au["events"]:
+            if kind == "kick":
+                self.kick_avg += (strength - self.kick_avg) * 0.1
+                scene.add_ripple(t, (0.45 + 0.55 * strength) * st)
+                since = t - self.last_bolt
+                accent = strength > max(0.5, self.kick_avg * 1.35) and since > 0.7      # особливо сильний удар
+                if st > 0.55 and (since > self.next_gap or accent):
+                    self.last_bolt = t
+                    # наступна — через 1..3 с, частіше, коли музика гучніша
+                    self.next_gap = self.rng.uniform(1.0, 3.0) * (1.25 - 0.6 * au["level"])
+                    scene.add_bolt(t, 0.6 + 0.4 * strength)
+            elif kind == "hat":
+                for _ in range(1 + int(strength * 2)):
+                    scene.add_ripple(t, 0.3 * st)
+        return st
+
+
+# ═════════════ вивід у термінал ═════════════
+class Renderer:
+    def __init__(self, blocks, seed):
+        self.blocks, self.seed, self.scene, self.size = blocks, seed, None, None
+        self.cache = {}
+
+    @staticmethod
+    def cell_aspect():
+        """Висота клітинки / ширина — з пікселів вікна (на дрібному шрифті це не 2, а ~2.7)."""
+        try:
+            import fcntl, struct
+            rows, cols, xp, yp = struct.unpack("HHHH", fcntl.ioctl(sys.stdout.fileno(), termios.TIOCGWINSZ, b"\0" * 8))
+            if xp and yp and rows and cols:
+                return max(1.2, min(3.5, (yp / rows) / (xp / cols)))
+        except OSError:
+            pass
+        return 2.0
+
+    def ensure(self, cols, lines):
+        if self.size != (cols, lines, self.blocks) or self.scene is None:
+            self.size = (cols, lines, self.blocks)
+            asp = self.cell_aspect()
+            if self.blocks:
+                self.scene = Scene(cols, lines * 2, asp / 2, self.seed)
+            else:
+                self.scene = Scene(cols, lines, asp, self.seed)
+
+    def code(self, c, bg=False):
+        key = c | (1 << 24) if bg else c
+        s = self.cache.get(key)
+        if s is None:
+            s = self.cache[key] = f"\x1b[{48 if bg else 38};2;{c >> 16};{(c >> 8) & 255};{c & 255}m"
+        return s
+
+    @staticmethod
+    def pack(a):
+        a = a.astype(np.uint32)
+        return (a[..., 0] << 16) | (a[..., 1] << 8) | a[..., 2]
+
+    def emit(self, fg, bg, ch):
+        """Коди кольору лише там, де колір змінюється (цикл по відрізках, а не по клітинках)."""
+        out = []
+        for r in range(fg.shape[0]):
+            f, b = fg[r], bg[r]
+            chg = np.ones(len(f), bool)
+            chg[1:] = (f[1:] != f[:-1]) | (b[1:] != b[:-1])
+            starts = np.flatnonzero(chg).tolist() + [len(f)]
+            text = "".join(ch[r].tolist())
+            fl, bl_ = f.tolist(), b.tolist()
+            parts = [f"\x1b[{r + 1};1H"]
+            lf = lb = -1
+            for i in range(len(starts) - 1):
+                s0 = starts[i]
+                if fl[s0] != lf:
+                    parts.append(self.code(fl[s0])); lf = fl[s0]
+                if bl_[s0] != lb:
+                    parts.append(self.code(bl_[s0], True)); lb = bl_[s0]
+                parts.append(text[s0:starts[i + 1]])
+            out.append("".join(parts))
+        return "".join(out) + "\x1b[0m"
+
+    def render(self, t, dt, wind, st, au):
+        sc = self.scene
+        img, gl = sc.frame(t, dt, wind, st, au)
+        if self.blocks:
+            q = img.astype(np.uint32) & 0xFC
+            top, bot = self.pack(q[0::2]), self.pack(q[1::2])
+            n = min(len(top), len(bot))
+            return self.emit(top[:n], bot[:n], np.full(top[:n].shape, "▀"))
+        lum = img @ C(0.3, 0.55, 0.15)
+        idx = np.clip(lum / 255 * (len(RAMP) - 1) * 0.8 + sc.tex * 14 + 2, 1, len(RAMP) - 1).astype(int)
+        ch = np.where(gl != "", gl, RAMP[idx])
+        # дрібні символи тонкі — більшу частину клітинки видно як фон, тож фон майже рідного кольору
+        fgq = np.clip(img * 1.18 + 22, 0, 255).astype(np.uint32) & 0xF8
+        bgq = (img * 0.66).astype(np.uint32) & 0xF0
+        if sc.gw > 12 and sc.gh > 6:                       # 桜 у правому верхньому куті
+            r0, c0 = max(1, sc.gh // 14), sc.gw - max(6, sc.gw // 24)
+            fgq[r0, c0] = (255, 240, 248); ch[r0, c0] = "桜"; ch[r0, c0 + 1] = ""
+        return self.emit(self.pack(fgq), self.pack(bgq), ch)
+
+
+def kitty_font(size):
+    """Змінити шрифт вікна kitty (потрібні allow_remote_control socket-only + listen_on)."""
+    if not os.environ.get("KITTY_LISTEN_ON") or not shutil.which("kitten"):
+        return False
+    try:
+        return subprocess.run(["kitten", "@", "set-font-size", "--", str(size)], capture_output=True,
+                              timeout=3).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="sakura", description="сакура в терміналі, що реагує на музику (гроза під біт)")
+    ap.add_argument("--font", type=float, default=4.0, help="розмір шрифту kitty на час роботи (0 — не міняти)")
+    ap.add_argument("--source", help="джерело звуку (за замовчуванням монітор системного виходу)")
+    ap.add_argument("--no-audio", action="store_true", help="без звуку — лише ясна погода (гроза — клавішею s)")
+    ap.add_argument("--demo", action="store_true", help="штучний біт: 30 с гроза, 12 с тиша — для показу")
+    ap.add_argument("--storm", action="store_true", help="одразу гроза")
+    ap.add_argument("--blocks", action="store_true", help="кольорові блоки замість символів")
+    ap.add_argument("--fps", type=int, default=20)
+    ap.add_argument("--seed", type=int, default=2026)
+    ap.add_argument("--frames", type=int, default=0, help="вийти після N кадрів (для тестів)")
+    ap.add_argument("--version", action="version", version=__version__)
+    a = ap.parse_args()
+
+    audio = None
+    if a.demo:
+        audio = DemoAudio()
+    elif not a.no_audio:
+        audio = Audio(a.source)
+    if audio:
+        audio.start()
+    silent = dict(level=0.0, bass=0.0, mid=0.0, treble=0.0, active=False, events=[])
+
+    out = sys.stdout
+    tty_in = sys.stdin.isatty()
+    fd = sys.stdin.fileno() if tty_in else None
+    old = termios.tcgetattr(fd) if tty_in else None
+    if tty_in:
+        tty.setcbreak(fd)
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    font_changed = a.font > 0 and tty_in and kitty_font(a.font)
+    if font_changed:
+        time.sleep(0.15)
+    out.write("\x1b[?1049h\x1b[?25l\x1b[2J")
+    R = Renderer(a.blocks, a.seed)
+    W = Weather()
+    if a.storm:
+        W.force, W.s = True, 1.0
+    wind, paused, t, n = 1.0, False, 0.0, 0
+    frame_dt = 1 / max(1, a.fps)
+    start = last = time.monotonic()
+    try:
+        while True:
+            cols, lines = shutil.get_terminal_size((100, 30))
+            now = time.monotonic(); dt = min(0.1, now - last); last = now
+            R.ensure(cols, lines)
+            au = audio.snapshot() if audio and audio.ok else silent
+            if not paused:
+                t = now - start
+                st = W.update(dt, au, R.scene, t)
+                out.write("\x1b[?2026h" + R.render(t, dt, wind, st, au) + "\x1b[?2026l")
+                out.flush()
+            n += 1
+            if a.frames and n >= a.frames:
+                break
+            wait = max(0.0, frame_dt - (time.monotonic() - now))
+            if tty_in and select.select([sys.stdin], [], [], wait)[0]:
+                k = os.read(fd, 16).decode(errors="ignore")
+                if k in ("q", "Q", "\x1b"):
+                    break
+                if k == " ":
+                    paused = not paused
+                elif k in ("s", "S"):              # авто → гроза → ясно → авто
+                    W.force = True if W.force is None else (False if W.force else None)
+                elif k in ("b", "B"):
+                    R.blocks = not R.blocks; out.write("\x1b[2J")
+                elif k in ("+", "="):
+                    wind = min(4.0, wind + 0.4)
+                elif k in ("-", "_"):
+                    wind = max(0.0, wind - 0.4)
+                elif k in ("r", "R"):
+                    R.seed += 1; R.scene = None
+            elif not tty_in:
+                time.sleep(wait)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        out.write("\x1b[0m\x1b[?25h\x1b[?1049l")
+        out.flush()
+        if audio:
+            audio.stop()
+        if font_changed:
+            kitty_font(0)
+        if tty_in:
+            termios.tcsetattr(fd, termios.TCSADRAIN, old)
+
+
+if __name__ == "__main__":
+    main()
