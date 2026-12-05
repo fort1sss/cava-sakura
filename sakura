@@ -179,7 +179,8 @@ class Audio(threading.Thread):
                         band = int(round(float((np.arange(lo, hi) * w).sum() / w.sum()))) if w.sum() > 0 else int(i)
                         if clock - last[band] > 0.12:
                             last[band] = clock
-                            evs.append((time.monotonic(), band, min(1.0, (accS[i] - 2.2) / 6 + 0.3)))
+                            # висота «стовпчика» цієї смуги (як у cava, з автопідсиленням) — розмір блискавки
+                            evs.append((time.monotonic(), band, min(1.0, (accS[i] - 2.2) / 6 + 0.3), float(norm[band])))
             prev_lin = lin
             if rms > 0.004:
                 self._on += hop_t; self._off = 0.0
@@ -229,13 +230,13 @@ class DemoAudio:
             b = int(t * 124 / 60)
             if b != self.beat:
                 self.beat = b
-                evs.append((time.monotonic(), 1, 1.0 if b % 4 == 0 else 0.7))     # бочка — зліва
+                evs.append((time.monotonic(), 1, 1.0, 1.0 if b % 4 == 0 else 0.6))  # бочка — зліва
                 if b % 2:
-                    evs.append((time.monotonic(), 5, 0.8))                         # снейр — посередині
+                    evs.append((time.monotonic(), 5, 0.8, 0.75))                    # снейр — посередині
             h = int(t * 124 / 30)
             if h != self.hat and h % 2:
                 self.hat = h
-                evs.append((time.monotonic(), 10, 0.5))                           # хай-хет — справа
+                evs.append((time.monotonic(), 10, 0.5, 0.3))                      # хай-хет — справа (далеко)
         ph = (t * 124 / 60) % 1
         return dict(level=0.6 if playing else 0.0, bass=(1 - ph) ** 2 if playing else 0.0, mid=0.5 if playing else 0,
                     treble=0.4 if playing else 0, active=playing, events=evs)
@@ -505,46 +506,45 @@ class Scene:
         if len(self.ripples) > 40:
             self.ripples.pop(0)
 
-    def add_bolt(self, t, strength, place=None):
-        """Блискавка: ламана від хмар донизу з відгалуженнями; удар — у гору, берег або воду.
+    def add_bolt(self, t, size, place=None):
+        """Блискавка: ламана від хмар донизу з відгалуженнями.
 
-        place — знайомий звук: тоді звідки й куди б'є — завжди те саме, міняється лише форма."""
+        place — смуга частот: звідки й куди б'є по горизонталі — завжди те саме, міняється лише форма.
+        size 0..1 — як висота стовпчика в cava: тихий звук — далека блискавка (маленька, тонка, тьмяна,
+        б'є в дальні пагорби), гучний — близька (від самого верху аж до води біля тебе, товста, яскрава)."""
         rng = self.rng
         gw, gh = self.gw, self.gh
+        s = float(min(1.0, max(0.0, size)))
         if place is not None:
-            x0, (x1, dy1) = place[1] * gw, place[2]
-            x1 *= gw
-            end_y = (self.hz + dy1) * gh
-            y = 0.1 * gh
+            x0, x1 = place[1] * gw, place[2][0] * gw
         else:
             x0 = min(gw * 0.9, max(gw * 0.1, (0.5 + rng.normal(0, 0.18)) * gw))
             x1 = x0 + rng.normal(0, 0.05) * gw
-            y = rng.uniform(0.05, 0.15) * gh
-            end_y = (self.hz + rng.uniform(-0.12, 0.08)) * gh
+        y = (0.24 - 0.22 * s) * gh                        # близька починається з самого верху
+        end_y = (self.hz - 0.07 + 0.4 * s) * gh           # далека — у пагорби за озером, близька — у воду біля тебе
+        x1 = x0 + (x1 - x0) * (0.4 + s)
         y0, x = y, x0
         main, branches = [], []
-        step_y = max(1.0, gh / 60)
+        step_y = max(1.0, gh / 60) * (0.6 + 0.8 * s)
+        jit = step_y * self.asp * (0.5 + 0.7 * s)
         while y < end_y:
             main.append((x, y))
             y += step_y * rng.uniform(0.6, 1.4)
-            x += rng.normal(0, step_y * self.asp * 0.9)
+            x += rng.normal(0, jit)
             target = x0 + (x1 - x0) * min(1.0, (y - y0) / max(1.0, end_y - y0))
             x += (target - x) * 0.3                    # зигзаг довільний, але веде до своєї точки удару
-            if rng.random() < 0.08 and y < end_y * 0.8:
-                bx, by, n = x, y, rng.integers(4, 12)
+            if rng.random() < 0.03 + 0.1 * s and y < y0 + (end_y - y0) * 0.8:
+                bx, by, n = x, y, rng.integers(3, 6 + int(8 * s))
                 br = []
                 for _ in range(n):
                     br.append((bx, by))
                     by += step_y * rng.uniform(0.5, 1.2)
-                    bx += rng.normal(rng.choice((-1, 1)) * step_y * self.asp * 0.8, step_y * self.asp * 0.6)
+                    bx += rng.normal(rng.choice((-1, 1)) * jit * 0.9, jit * 0.6)
                 branches.append(br)
-        x = x1
-        main.append((x, end_y))
-        hits_water = end_y > self.hzr
-        self.bolts.append([main, branches, t, strength, x, hits_water])
-        self.bolts = self.bolts[-3:]
-        if hits_water:
-            self.add_ripple(t, 1.0, x, end_y + 1)
+        main.append((x1, end_y))
+        width = 0 if s < 0.33 else (1 if s < 0.66 else 2)
+        self.bolts.append([main, branches, t, 0.35 + 0.65 * s, x1, width])
+        self.bolts = self.bolts[-6:]
 
     # ── кадр
     def frame(self, t, dt, wind, st, au):
@@ -583,9 +583,6 @@ class Scene:
             alive.append(b)
             env = b[3] * max(0.0, 1 - age / BOLT_LIFE) * (0.55 + 0.45 * math.cos(age * 38) ** 2)
             self.flash = max(self.flash, env)
-            col = C(236, 238, 255) * (0.6 + 0.4 * env)
-            for path, w in [(b[0], 2)] + [(br, 1) for br in b[1]]:
-                self.draw_path(img, gl, path, col, w, glyph=True)
         self.bolts = alive
         if self.flash > 0:
             fl = self.flash
@@ -617,6 +614,14 @@ class Scene:
 
         # кола на воді
         self.draw_ripples(img, gl, t)
+
+        # самі блискавки — після води: близька б'є у воду просто перед тобою
+        for b in self.bolts:
+            age = t - b[2]
+            env = b[3] * max(0.0, 1 - age / BOLT_LIFE) * (0.55 + 0.45 * math.cos(age * 38) ** 2)
+            col = C(236, 238, 255) * (0.6 + 0.4 * env)
+            for path, w in [(b[0], b[5])] + [(br, max(0, b[5] - 1)) for br in b[1]]:
+                self.draw_path(img, gl, path, col, w, glyph=True)
 
         # торії у воді
         refl = self.torii_refl[rows[:, None], cols]
@@ -798,9 +803,10 @@ class Scene:
 class Weather:
     """Плавний перехід: гроза набирає силу ~4 с після початку музики і відходить ~6 с після тиші.
 
-    Удари розкладені по небу, як стовпчики cava: низькі частоти (бочка) — ліворуч, середні (снейр) —
-    посередині, високі (хай-хети) — праворуч. Той самий звук потрапляє в ту саму смугу, тож блискавка
-    б'є в те саме місце (форма щоразу нова). Сильний удар — блискавка, слабший — коло на воді під тим місцем.
+    Звук — це лише блискавки, розкладені як стовпчики cava: низькі частоти (бочка) — ліворуч,
+    середні (снейр) — посередині, високі (хай-хети) — праворуч; той самий звук б'є в те саме місце
+    (форма щоразу нова). Розмір блискавки = висота стовпчика: тихо — далека й маленька, гучно — близька й велика.
+    Кола на воді від звуку не залежать: просто краплі й сплески (у грозу — частіше).
     """
     BANDS = Audio.BANDS
 
@@ -808,14 +814,13 @@ class Weather:
         self.s = 0.0
         self.force = None              # None — авто, True/False — вручну (клавіша s)
         self.last_bolt = -10.0
-        self.avg = np.full(self.BANDS, 0.5)
+        self.rng = np.random.default_rng()
         r = np.random.default_rng(12)
-        # для кожної смуги — стале місце: звідки (x у небі) і куди б'є (x, висота відносно горизонту)
+        # для кожної смуги — стале місце: звідки (x у небі) і куди б'є (x)
         self.spots = []
         for i in range(self.BANDS):
             x = 0.12 + 0.76 * (i + 0.5) / self.BANDS
-            self.spots.append([None, x, (x + r.uniform(-0.035, 0.035), float(r.uniform(-0.1, 0.08))), 0])
-        self.ripple_y = r.uniform(0.15, 0.85, self.BANDS)
+            self.spots.append([None, x, (x + r.uniform(-0.035, 0.035), 0.0), 0])
         self.usage = np.zeros(self.BANDS)              # як часто смуга спрацьовувала останні секунди
 
     def update(self, dt, au, scene, t):
@@ -823,26 +828,23 @@ class Weather:
         rate = 1 / 4.0 if target > self.s else 1 / 6.0
         self.s += max(-rate * dt, min(rate * dt, target - self.s))
         st = self.s * self.s * (3 - 2 * self.s)          # плавний початок і кінець
-        if st < 0.05:
-            return st
+        # кола на воді — просто так: зрідка в ясну погоду, часто в грозу
+        if self.rng.random() < (0.35 + 4.0 * st) * dt:
+            scene.add_ripple(t, self.rng.uniform(0.15, 0.55) * (0.6 + 0.4 * st))
         self.usage *= 0.5 ** (dt / 3.0)                # «пам'ять» ~3 с
-        for _, band, strength in au["events"]:
+        if st < 0.5:                                   # блискавки — коли гроза вже набрала силу
+            return st
+        for _, band, strength, amp in au["events"]:
             # той самий звук інколи потрапляє в сусідню смугу — притягуємо до тієї, що спрацьовувала частіше
             nb_ = [b for b in (band - 1, band + 1) if 0 <= b < self.BANDS]
             top = max(nb_, key=lambda b: self.usage[b]) if nb_ else band
             if self.usage[top] > 1.5 * self.usage[band] + 0.5:
                 band = top
             self.usage[band] += 1
-            self.avg[band] += (strength - self.avg[band]) * 0.1
-            spot = self.spots[band]
-            strong = strength >= max(0.3, self.avg[band] * 0.8)
-            if strong and st > 0.5 and t - self.last_bolt > 0.08:
+            if t - self.last_bolt > 0.03:
                 self.last_bolt = t
-                scene.add_bolt(t, 0.55 + 0.45 * strength, spot)
-            else:                                          # слабший удар — коло на воді під своїм місцем
-                x = spot[2][0] * scene.gw
-                y = scene.hzr + 2 + self.ripple_y[band] * (scene.gh - scene.hzr - 3)
-                scene.add_ripple(t, (0.3 + 0.5 * strength) * st, x, y)
+                size = (0.75 * amp + 0.25 * strength) * (0.6 + 0.4 * st)
+                scene.add_bolt(t, size, self.spots[band])
         return st
 
 
