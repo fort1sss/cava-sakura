@@ -71,12 +71,12 @@ sakura --no-audio   # clear weather only (toggle the storm with s)
 Options:
 - `--font N`: kitty font size while running (default 4; `0` keeps the current size).
 - `--source NAME`: a different audio source (see `pactl list short sources`).
-- `--fps N` (default 20), `--blocks`, `--seed N`.
+- `--fps N` (default 30), `--blocks`, `--seed N`.
 
 ## Performance
 
-With a tiny font that's ~75k cells per frame, so sakura uses about one CPU core at ~15–20 fps.
-For a lighter load use `sakura --font 6` or `--fps 12`.
+With a tiny font that's ~75k cells per frame. A frame takes ~25 ms in clear weather and ~40 ms in a storm
+(only changed rows are sent to the terminal), which gives ~25–30 fps. For a lighter load use `sakura --font 6` or `--fps 15`.
 
 ## Inspiration
 
