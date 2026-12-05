@@ -114,17 +114,25 @@ class Audio(threading.Thread):
         if self.proc:
             self.proc.terminate()
 
+    BANDS = 12                                         # як стовпчики cava: 50 Гц … 10 кГц, логарифмічно
+
     def run(self):
         buf = np.zeros(self.N)
         win = np.hanning(self.N)
         freqs = np.fft.rfftfreq(self.N, 1 / self.RATE)
-        bands = {"bass": (freqs >= 40) & (freqs < 160), "mid": (freqs >= 160) & (freqs < 2000),
-                 "treble": (freqs >= 2000) & (freqs < 9000)}
-        peak = {k: 1e-6 for k in bands}
-        prev = {k: 0.0 for k in bands}
-        fmean = {"bass": 0.0, "treble": 0.0}
-        fvar = {"bass": 1e-4, "treble": 1e-4}
-        last = {"bass": 0.0, "treble": 0.0}
+        edges = np.geomspace(50, 10000, self.BANDS + 1)
+        fb = [(freqs >= lo) & (freqs < hi) for lo, hi in zip(edges, edges[1:])]
+        fb = [m if m.any() else (np.abs(freqs - lo) == np.abs(freqs - lo).min()) for m, lo in zip(fb, edges)]
+        nb = self.BANDS
+        peak = np.full(nb, 1e-6)                       # автопідсилення по смугах (як у cava)
+        prev = np.zeros(nb)
+        fmean = np.zeros(nb); fvar = np.full(nb, 1e-4)
+        last = np.full(nb, -1.0)
+        groups = {"bass": slice(0, 3), "mid": slice(3, 8), "treble": slice(8, nb)}
+        clock = 0.0                                    # час за семплами
+        win_left = 0
+        WIN = 3
+        prev_lin = np.zeros(nb)
         hop_t = self.HOP / self.RATE
         need = self.HOP * 2
         rd = self.proc.stdout
@@ -134,37 +142,54 @@ class Audio(threading.Thread):
                 self.ok = False
                 return
             self.last_data = time.monotonic()
+            clock += hop_t
             x = np.frombuffer(raw, "<i2").astype(float) / 32768.0
             buf = np.roll(buf, -self.HOP); buf[-self.HOP:] = x
             rms = math.sqrt(float(np.mean(x * x)))
-            mag = np.abs(np.fft.rfft(buf * win))
-            now = time.monotonic()
-            e = {k: math.log1p(float(np.sum(mag[m] ** 2)) * 50) for k, m in bands.items()}
-            norm = {}
-            for k in bands:
-                peak[k] = max(e[k], peak[k] * 0.99985, 1e-6)       # автопідсилення (як у cava)
-                norm[k] = min(1.0, e[k] / peak[k])
+            p2 = np.abs(np.fft.rfft(buf * win)) ** 2
+            e = np.log1p(np.array([p2[m].sum() for m in fb]) * 50)
+            peak = np.maximum(np.maximum(e, peak * 0.99985), 1e-6)
+            norm = np.minimum(1.0, e / peak)
+            # удар у смузі — різкий приріст енергії понад її звичний рівень (адаптивний поріг)
+            flux = np.maximum(0.0, e - prev)
+            prev = e
+            d = flux - fmean
+            fmean += 0.02 * d
+            fvar = 0.98 * fvar + 0.02 * d * d
+            sd = np.sqrt(fvar)
+            score = (flux - fmean) / (sd + 1e-9)
+            hit = (score > 2.2) & (norm > 0.3) & (clock - last > 0.12) & (rms > 0.003)
             evs = []
-            for k, kind, gap, kk in (("bass", "kick", 0.17, 2.0), ("treble", "hat", 0.11, 2.3)):
-                flux = max(0.0, e[k] - prev[k])
-                d = flux - fmean[k]
-                fmean[k] += 0.02 * d
-                fvar[k] = 0.98 * fvar[k] + 0.02 * d * d
-                sd = math.sqrt(fvar[k])
-                if flux > fmean[k] + kk * sd and norm[k] > 0.35 and now - last[k] > gap and rms > 0.003:
-                    last[k] = now
-                    evs.append((now, kind, min(1.0, (flux - fmean[k]) / (sd * 6 + 1e-9))))
-                prev[k] = e[k]
-            # музика грає? (тиша на моніторі — це майже нулі)
+            # удар збираємо ~3 кроки (17 мс): різні смуги одного звуку спрацьовують не одночасно
+            lin = np.array([p2[m].sum() for m in fb])
+            if hit.any() and win_left == 0:
+                win_left, accS, accH, base, accE = WIN, np.zeros(nb), np.zeros(nb, bool), prev_lin, np.zeros(nb)
+            if win_left:
+                accS = np.maximum(accS, score)
+                accH |= hit
+                accE = np.maximum(accE, lin)
+                win_left -= 1
+                if win_left == 0:
+                    added = np.maximum(accE - base, 0)
+                    # окремі звуки — піки сили удару по смугах (не ближче 3 смуг: бочка і снейр на одній долі — дві події)
+                    cand = [i for i in np.flatnonzero(accH) if accS[i] >= accS[max(0, i - 2):i + 3].max()]
+                    for i in cand:
+                        lo, hi = max(0, i - 2), min(nb, i + 3)
+                        w = added[lo:hi]
+                        band = int(round(float((np.arange(lo, hi) * w).sum() / w.sum()))) if w.sum() > 0 else int(i)
+                        if clock - last[band] > 0.12:
+                            last[band] = clock
+                            evs.append((time.monotonic(), band, min(1.0, (accS[i] - 2.2) / 6 + 0.3)))
+            prev_lin = lin
             if rms > 0.004:
                 self._on += hop_t; self._off = 0.0
             else:
                 self._off += hop_t; self._on = 0.0
             with self.lock:
                 self.level += (min(1.0, rms * 6) - self.level) * 0.14
-                self.bass += (norm["bass"] - self.bass) * 0.2
-                self.mid += (norm["mid"] - self.mid) * 0.17
-                self.treble += (norm["treble"] - self.treble) * 0.17
+                self.bass += (float(norm[groups["bass"]].mean()) - self.bass) * 0.2
+                self.mid += (float(norm[groups["mid"]].mean()) - self.mid) * 0.17
+                self.treble += (float(norm[groups["treble"]].mean()) - self.treble) * 0.17
                 if self._on > 0.35:
                     self.active = True
                 elif self._off > 2.0:
@@ -204,11 +229,13 @@ class DemoAudio:
             b = int(t * 124 / 60)
             if b != self.beat:
                 self.beat = b
-                evs.append((time.monotonic(), "kick", 1.0 if b % 4 == 0 else 0.55))
+                evs.append((time.monotonic(), 1, 1.0 if b % 4 == 0 else 0.7))     # бочка — зліва
+                if b % 2:
+                    evs.append((time.monotonic(), 5, 0.8))                         # снейр — посередині
             h = int(t * 124 / 30)
             if h != self.hat and h % 2:
                 self.hat = h
-                evs.append((time.monotonic(), "hat", 0.5))
+                evs.append((time.monotonic(), 10, 0.5))                           # хай-хет — справа
         ph = (t * 124 / 60) % 1
         return dict(level=0.6 if playing else 0.0, bass=(1 - ph) ** 2 if playing else 0.0, mid=0.5 if playing else 0,
                     treble=0.4 if playing else 0, active=playing, events=evs)
@@ -478,20 +505,31 @@ class Scene:
         if len(self.ripples) > 40:
             self.ripples.pop(0)
 
-    def add_bolt(self, t, strength):
-        """Блискавка: ламана від хмар донизу з відгалуженнями; удар — у гору, берег або воду."""
+    def add_bolt(self, t, strength, place=None):
+        """Блискавка: ламана від хмар донизу з відгалуженнями; удар — у гору, берег або воду.
+
+        place — знайомий звук: тоді звідки й куди б'є — завжди те саме, міняється лише форма."""
         rng = self.rng
         gw, gh = self.gw, self.gh
-        x = (0.5 + rng.normal(0, 0.18)) * gw
-        x = min(gw * 0.9, max(gw * 0.1, x))
-        y = rng.uniform(0.05, 0.15) * gh
-        end_y = (self.hz + rng.uniform(-0.12, 0.08)) * gh
+        if place is not None:
+            x0, (x1, dy1) = place[1] * gw, place[2]
+            x1 *= gw
+            end_y = (self.hz + dy1) * gh
+            y = 0.1 * gh
+        else:
+            x0 = min(gw * 0.9, max(gw * 0.1, (0.5 + rng.normal(0, 0.18)) * gw))
+            x1 = x0 + rng.normal(0, 0.05) * gw
+            y = rng.uniform(0.05, 0.15) * gh
+            end_y = (self.hz + rng.uniform(-0.12, 0.08)) * gh
+        y0, x = y, x0
         main, branches = [], []
         step_y = max(1.0, gh / 60)
         while y < end_y:
             main.append((x, y))
             y += step_y * rng.uniform(0.6, 1.4)
             x += rng.normal(0, step_y * self.asp * 0.9)
+            target = x0 + (x1 - x0) * min(1.0, (y - y0) / max(1.0, end_y - y0))
+            x += (target - x) * 0.3                    # зигзаг довільний, але веде до своєї точки удару
             if rng.random() < 0.08 and y < end_y * 0.8:
                 bx, by, n = x, y, rng.integers(4, 12)
                 br = []
@@ -500,6 +538,7 @@ class Scene:
                     by += step_y * rng.uniform(0.5, 1.2)
                     bx += rng.normal(rng.choice((-1, 1)) * step_y * self.asp * 0.8, step_y * self.asp * 0.6)
                 branches.append(br)
+        x = x1
         main.append((x, end_y))
         hits_water = end_y > self.hzr
         self.bolts.append([main, branches, t, strength, x, hits_water])
@@ -759,15 +798,25 @@ class Scene:
 class Weather:
     """Плавний перехід: гроза набирає силу ~4 с після початку музики і відходить ~6 с після тиші.
 
-    Удари: кожен сильний kick → блискавка (вона ж підсвічує небо; удар у воду — коло на місці удару);
-    слабкий kick → коло на воді; hat → маленькі кола. Поки гроза не набрала силу — замість блискавок кола.
+    Удари розкладені по небу, як стовпчики cava: низькі частоти (бочка) — ліворуч, середні (снейр) —
+    посередині, високі (хай-хети) — праворуч. Той самий звук потрапляє в ту саму смугу, тож блискавка
+    б'є в те саме місце (форма щоразу нова). Сильний удар — блискавка, слабший — коло на воді під тим місцем.
     """
+    BANDS = Audio.BANDS
 
     def __init__(self):
         self.s = 0.0
         self.force = None              # None — авто, True/False — вручну (клавіша s)
         self.last_bolt = -10.0
-        self.kick_avg = 0.5
+        self.avg = np.full(self.BANDS, 0.5)
+        r = np.random.default_rng(12)
+        # для кожної смуги — стале місце: звідки (x у небі) і куди б'є (x, висота відносно горизонту)
+        self.spots = []
+        for i in range(self.BANDS):
+            x = 0.12 + 0.76 * (i + 0.5) / self.BANDS
+            self.spots.append([None, x, (x + r.uniform(-0.035, 0.035), float(r.uniform(-0.1, 0.08))), 0])
+        self.ripple_y = r.uniform(0.15, 0.85, self.BANDS)
+        self.usage = np.zeros(self.BANDS)              # як часто смуга спрацьовувала останні секунди
 
     def update(self, dt, au, scene, t):
         target = 1.0 if (au["active"] if self.force is None else self.force) else 0.0
@@ -776,18 +825,24 @@ class Weather:
         st = self.s * self.s * (3 - 2 * self.s)          # плавний початок і кінець
         if st < 0.05:
             return st
-        for _, kind, strength in au["events"]:
-            if kind == "kick":
-                self.kick_avg += (strength - self.kick_avg) * 0.1
-                strong = strength >= max(0.3, self.kick_avg * 0.8)
-                if strong and st > 0.5 and t - self.last_bolt > 0.22:
-                    self.last_bolt = t                     # кожен сильний удар — блискавка
-                    scene.add_bolt(t, 0.55 + 0.45 * strength)
-                else:
-                    scene.add_ripple(t, (0.35 + 0.45 * strength) * st)   # слабкий удар — коло на воді
-            elif kind == "hat":
-                for _ in range(1 + int(strength * 2)):
-                    scene.add_ripple(t, 0.3 * st)
+        self.usage *= 0.5 ** (dt / 3.0)                # «пам'ять» ~3 с
+        for _, band, strength in au["events"]:
+            # той самий звук інколи потрапляє в сусідню смугу — притягуємо до тієї, що спрацьовувала частіше
+            nb_ = [b for b in (band - 1, band + 1) if 0 <= b < self.BANDS]
+            top = max(nb_, key=lambda b: self.usage[b]) if nb_ else band
+            if self.usage[top] > 1.5 * self.usage[band] + 0.5:
+                band = top
+            self.usage[band] += 1
+            self.avg[band] += (strength - self.avg[band]) * 0.1
+            spot = self.spots[band]
+            strong = strength >= max(0.3, self.avg[band] * 0.8)
+            if strong and st > 0.5 and t - self.last_bolt > 0.08:
+                self.last_bolt = t
+                scene.add_bolt(t, 0.55 + 0.45 * strength, spot)
+            else:                                          # слабший удар — коло на воді під своїм місцем
+                x = spot[2][0] * scene.gw
+                y = scene.hzr + 2 + self.ripple_y[band] * (scene.gh - scene.hzr - 3)
+                scene.add_ripple(t, (0.3 + 0.5 * strength) * st, x, y)
         return st
 
 

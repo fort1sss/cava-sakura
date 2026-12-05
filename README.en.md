@@ -26,13 +26,17 @@ Everything is drawn with small truecolor characters, ASCII-art style. The scene 
 |---|---|
 | Music starts (≈0.4 s of sound) | clouds roll in over ~4 s, it gets darker, rain starts, the wind picks up |
 | Silence (≈2 s) | the storm passes over ~6 s and the clear night returns |
-| Strong kick (bass 40–160 Hz) | lightning on every hit: the sky and clouds flash, the bolt is reflected in the lake; a strike on the water leaves a ripple there |
-| Weak kick | a ripple on the water |
-| Snare, hi-hats (2–9 kHz) | small ripples |
+| Strong hit (any band) | lightning: the sky and clouds flash, the bolt is reflected in the lake; a strike on the water leaves a ripple there |
+| Weaker hit | a ripple on the water below the same spot |
 | Loudness | rain density, wind strength (branches, petals), cloud speed |
 | Sustained bass | choppier water, clouds glow |
 
-Beats are detected from spectral flux with an adaptive threshold, and gain adjusts itself like cava's, so quiet and loud music both work.
+**Where lightning strikes works like cava's bars.**
+The sound is split into 12 bands from 50 Hz to 10 kHz (log-spaced, like cava), and each band has a fixed spot in the sky.
+Kick and bass hit on the left, snare and vocals in the middle, hi-hats and cymbals on the right.
+The same sound lands in the same band every time, so its lightning strikes the same place; only the zigzag changes.
+
+Hits are detected per band from spectral flux with an adaptive threshold, and gain adjusts itself like cava's, so quiet and loud music both work.
 Audio comes from the monitor of your system output (whatever is playing), no microphone needed.
 
 ## Install
