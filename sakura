@@ -2,8 +2,8 @@
 """sakura — живий пейзаж із сакурою в терміналі, що реагує на музику (як cava).
 
 Тиша: ясна пастельна ніч — озеро з туманом, гора, торії у воді, сакура, що гойдається,
-і пелюстки, що падають. Музика: небо плавно затягує грозою — хмари, дощ, вітер, на бас-біт
-б'ють блискавки (з відображенням у воді), по воді розходяться кола. Музика стихла —
+і пелюстки, що падають. Музика: небо плавно затягує грозою — хмари, дощ, вітер;
+на кожен сильний біт б'є блискавка (з відображенням у воді), на слабші — кола по воді. Музика стихла —
 так само плавно проясніється.
 
 Звук береться з монітора системного виходу (PipeWire / PulseAudio: parec або pw-record).
@@ -21,6 +21,7 @@ RAMP = np.array(list("`.-':_,^=;><+!rc*/z?sLTv)J7(|Fi{C}fI31tlu[neoZ5Yxjya]2ESwq
 BLOSSOM_CH = np.array(list("%&@#8*oB0QWM"))
 PETAL_CH = np.array(list("*•·*✿"))
 RIPPLE_CH = np.array(list("~oO0~"))
+BOLT_LIFE = 0.42                       # с — коротко, щоб кожна блискавка «сиділа» на своєму ударі
 PINKS = np.array([(250, 150, 196), (236, 112, 168), (252, 182, 212), (218, 84, 148),
                   (192, 60, 126), (255, 206, 226), (244, 130, 182), (168, 46, 108)], float)
 
@@ -493,6 +494,7 @@ class Scene:
         main.append((x, end_y))
         hits_water = end_y > self.hzr
         self.bolts.append([main, branches, t, strength, x, hits_water])
+        self.bolts = self.bolts[-3:]
         if hits_water:
             self.add_ripple(t, 1.0, x, end_y + 1)
 
@@ -528,10 +530,10 @@ class Scene:
         alive = []
         for b in self.bolts:
             age = t - b[2]
-            if age > 0.6:
+            if age > BOLT_LIFE:
                 continue
             alive.append(b)
-            env = b[3] * max(0.0, 1 - age / 0.6) * (0.55 + 0.45 * math.cos(age * 38) ** 2)
+            env = b[3] * max(0.0, 1 - age / BOLT_LIFE) * (0.55 + 0.45 * math.cos(age * 38) ** 2)
             self.flash = max(self.flash, env)
             col = C(236, 238, 255) * (0.6 + 0.4 * env)
             for path, w in [(b[0], 2)] + [(br, 1) for br in b[1]]:
@@ -556,7 +558,7 @@ class Scene:
         if self.flash > 0:                                 # спалах і в воді
             img[wrows] += self.flash * 70 * C(0.85, 0.85, 1.0)
             for b in self.bolts:                           # відображення блискавки
-                env = b[3] * max(0.0, 1 - (t - b[2]) / 0.6)
+                env = b[3] * max(0.0, 1 - (t - b[2]) / BOLT_LIFE)
                 refl = [(x + shift[min(gh - 1, int(2 * hzr - y))] , 2 * hzr - y) for x, y in b[0] if 2 * hzr - y < gh]
                 self.draw_path(img, gl, refl, C(200, 200, 240) * (0.4 + 0.4 * env), 0, glyph=False)
         mist = cl["mist"] * (1 - st)
@@ -711,17 +713,15 @@ class Scene:
 class Weather:
     """Плавний перехід: гроза набирає силу ~4 с після початку музики і відходить ~6 с після тиші.
 
-    Удари: kick → коло на воді (сила = сила удару); сильний kick (рідко, з паузою) → блискавка;
-    hat → маленькі кола. Блискавки лише коли гроза вже набрала силу.
+    Удари: кожен сильний kick → блискавка (вона ж підсвічує небо; удар у воду — коло на місці удару);
+    слабкий kick → коло на воді; hat → маленькі кола. Поки гроза не набрала силу — замість блискавок кола.
     """
 
     def __init__(self):
         self.s = 0.0
         self.force = None              # None — авто, True/False — вручну (клавіша s)
         self.last_bolt = -10.0
-        self.next_gap = 1.5
         self.kick_avg = 0.5
-        self.rng = np.random.default_rng()
 
     def update(self, dt, au, scene, t):
         target = 1.0 if (au["active"] if self.force is None else self.force) else 0.0
@@ -733,14 +733,12 @@ class Weather:
         for _, kind, strength in au["events"]:
             if kind == "kick":
                 self.kick_avg += (strength - self.kick_avg) * 0.1
-                scene.add_ripple(t, (0.45 + 0.55 * strength) * st)
-                since = t - self.last_bolt
-                accent = strength > max(0.5, self.kick_avg * 1.35) and since > 0.7      # особливо сильний удар
-                if st > 0.55 and (since > self.next_gap or accent):
-                    self.last_bolt = t
-                    # наступна — через 1..3 с, частіше, коли музика гучніша
-                    self.next_gap = self.rng.uniform(1.0, 3.0) * (1.25 - 0.6 * au["level"])
-                    scene.add_bolt(t, 0.6 + 0.4 * strength)
+                strong = strength >= max(0.3, self.kick_avg * 0.8)
+                if strong and st > 0.5 and t - self.last_bolt > 0.22:
+                    self.last_bolt = t                     # кожен сильний удар — блискавка
+                    scene.add_bolt(t, 0.55 + 0.45 * strength)
+                else:
+                    scene.add_ripple(t, (0.35 + 0.45 * strength) * st)   # слабкий удар — коло на воді
             elif kind == "hat":
                 for _ in range(1 + int(strength * 2)):
                     scene.add_ripple(t, 0.3 * st)

@@ -3,8 +3,8 @@
 **[Українська](README.md)**
 
 A living cherry-blossom landscape in your terminal that listens to your music, like [cava](https://github.com/karlstav/cava).
-While it's quiet you get a clear pastel night. Start some music and the sky slowly turns stormy: lightning strikes,
-rain falls, and ripples spread across the lake on the beat. When the music stops, the sky clears just as smoothly.
+While it's quiet you get a clear pastel night. Start some music and the sky slowly turns stormy: lightning strikes on every strong beat,
+rain falls, and ripples spread across the lake. When the music stops, the sky clears just as smoothly.
 
 | Silence | Music |
 |---|---|
@@ -26,8 +26,8 @@ Everything is drawn with small truecolor characters, ASCII-art style. The scene 
 |---|---|
 | Music starts (≈0.4 s of sound) | clouds roll in over ~4 s, it gets darker, rain starts, the wind picks up |
 | Silence (≈2 s) | the storm passes over ~6 s and the clear night returns |
-| Kick drum (bass 40–160 Hz) | a ripple on the water; stronger hit, bigger ring |
-| Strong beat / accent | lightning: the sky and clouds flash, the bolt is reflected in the lake; a strike on the water leaves a ripple there |
+| Strong kick (bass 40–160 Hz) | lightning on every hit: the sky and clouds flash, the bolt is reflected in the lake; a strike on the water leaves a ripple there |
+| Weak kick | a ripple on the water |
 | Snare, hi-hats (2–9 kHz) | small ripples |
 | Loudness | rain density, wind strength (branches, petals), cloud speed |
 | Sustained bass | choppier water, clouds glow |
