@@ -3,12 +3,12 @@
 **[Українська](README.md)**
 
 A living cherry-blossom landscape in your terminal that listens to your music, like [cava](https://github.com/karlstav/cava).
-While it's quiet you get a clear pastel night. Start some music and the sky slowly turns stormy: lightning strikes on every strong beat,
-rain falls, and ripples spread across the lake. When the music stops, the sky clears just as smoothly.
+While it's quiet you get a clear pastel night. Start some music and a soft rain slowly sets in, a row of water spouts leaps out of the lake
+(exactly like cava's bars), and lightning strikes on every beat. When the music stops, the sky clears just as smoothly.
 
 | Silence | Music |
 |---|---|
-| ![Clear](docs/clear.webp) | ![Storm](docs/storm.webp) |
+| ![Clear](docs/clear.webp) | ![Rain](docs/rain.webp) |
 
 Everything is drawn with small truecolor characters, ASCII-art style. The scene adapts to the window size, so it looks best full screen.
 
@@ -20,26 +20,21 @@ Everything is drawn with small truecolor characters, ASCII-art style. The scene 
 - two cherry trees forming an arch; the canopy sways in the wind and petals drift down;
 - 桜 in the corner.
 
-## How the music drives the weather
+## How the music drives the picture
 
 | Sound | What happens |
 |---|---|
-| Music starts (≈0.4 s of sound) | clouds roll in over ~4 s, it gets darker, rain starts, the wind picks up |
-| Silence (≈2 s) | the storm passes over ~6 s and the clear night returns |
-| Any hit | lightning at its frequency band's spot; the sky and clouds flash, the bolt is reflected in the lake |
-| Loudness of the hit (bar height, like cava) | bolt size: quiet means a small, thin, distant bolt hitting the hills; loud means a close, thick, bright bolt from the very top down into the water in front of you |
-| Loudness | rain density, wind strength (branches, petals), cloud speed |
-| Sustained bass | choppier water, clouds glow |
+| Music starts (≈0.4 s of sound) | over ~4 s the sky turns soft grey, light clouds appear, a gentle rain starts, the wind picks up |
+| Silence (≈2 s) | the rain passes over ~6 s and the clear night returns |
+| The whole spectrum | **water spouts** in a row across the lake, exactly like cava's bars: 24 bands from 40 Hz to 12 kHz, bass on the left, highs on the right, height = band level, instant rise and gravity fall |
+| Beat (kick, bass ≈50–300 Hz) | **lightning** (each kick strikes its own fixed spot; louder means closer and bigger) and **all spouts jump at once** |
+| Loudness | rain density, wind strength (branches, petals) |
 
-**Where lightning strikes works like cava's bars.**
-The sound is split into 12 bands from 50 Hz to 10 kHz (log-spaced, like cava), and each band has a fixed spot in the sky.
-Kick and bass hit on the left, snare and vocals in the middle, hi-hats and cymbals on the right.
-The same sound lands in the same band every time, so its lightning strikes the same place; only the zigzag changes.
-The bar height (how loud the band is) sets how close the bolt is: the louder, the bigger.
+The spouts have volume: a shaded side and a lit side, water running upward, a foam cap with spray,
+a splash at the surface and a reflection in the lake. Gain adjusts itself (like cava's autosens) and the highs are lifted a little (like cava's eq),
+so quiet and loud music both work. Lightning flashes are soft, with no flicker.
 
-Ripples on the water don't depend on the music; they're just raindrops and splashes, more of them in a storm.
-
-Hits are detected per band from spectral flux with an adaptive threshold, and gain adjusts itself like cava's, so quiet and loud music both work.
+Ripples on the water don't depend on the music; they're just raindrops and splashes, more of them in the rain.
 Audio comes from the monitor of your system output (whatever is playing), no microphone needed.
 
 ## Install
@@ -61,16 +56,16 @@ In other terminals, make the font smaller yourself (e.g. Ctrl+−).
 
 ```bash
 sakura              # listens to system audio
-sakura --demo       # fake beat: 30 s storm, 12 s silence, to see it without music
-sakura --storm      # storm right away
-sakura --no-audio   # clear weather only (toggle the storm with s)
+sakura --demo       # fake beat: 30 s of rain with spouts and lightning, 12 s silence, to see it without music
+sakura --storm      # rain right away
+sakura --no-audio   # clear weather only (toggle the rain with s)
 ```
 
 | Key | Action |
 |---|---|
 | `q` / `Esc` | quit |
 | space | pause |
-| `s` | manual storm: auto → storm → clear → auto |
+| `s` | manual rain: auto → rain → clear → auto |
 | `b` | characters ↔ colour blocks |
 | `+` / `-` | more / less wind |
 | `r` | new trees |
@@ -82,7 +77,7 @@ Options:
 
 ## Performance
 
-With a tiny font that's ~75k cells per frame. A frame takes ~25 ms in clear weather and ~40 ms in a storm
+With a tiny font that's ~75k cells per frame. A frame takes ~25 ms in clear weather and ~35 ms in the rain
 (only changed rows are sent to the terminal), which gives ~25–30 fps. For a lighter load use `sakura --font 6` or `--fps 15`.
 
 ## Inspiration

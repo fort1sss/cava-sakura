@@ -82,6 +82,7 @@ class Audio(threading.Thread):
         self.lock = threading.Lock()
         self.events = collections.deque(maxlen=64)
         self.level = self.bass = self.mid = self.treble = 0.0
+        self.bars = np.zeros(self.NBARS)          # «стовпчики» cava: 0..1 по смугах частот
         self.active = False                       # чи грає музика (з гістерезисом)
         self._on = self._off = 0.0
         self.last_data = time.monotonic()
@@ -114,7 +115,9 @@ class Audio(threading.Thread):
         if self.proc:
             self.proc.terminate()
 
-    BANDS = 12                                         # як стовпчики cava: 50 Гц … 10 кГц, логарифмічно
+    BANDS = 12                                         # смуги для пошуку ударів: 50 Гц … 10 кГц, логарифмічно
+    NBARS = 24                                         # стовпчики (як у cava): 40 Гц … 12 кГц, логарифмічно
+    BAR_N = 2048                                       # довше вікно для стовпчиків — щоб розрізнити низькі частоти
 
     def run(self):
         buf = np.zeros(self.N)
@@ -130,6 +133,17 @@ class Audio(threading.Thread):
         last = np.full(nb, -1.0)
         groups = {"bass": slice(0, 3), "mid": slice(3, 8), "treble": slice(8, nb)}
         clock = 0.0                                    # час за семплами
+        # стовпчики: спектр з довшого вікна, проінтерпольований на логарифмічну сітку (як у cava)
+        bbuf = np.zeros(self.BAR_N)
+        bwin = np.hanning(self.BAR_N)
+        bfreqs = np.fft.rfftfreq(self.BAR_N, 1 / self.RATE)
+        bedges = np.geomspace(40, 12000, self.NBARS + 1)
+        grid = np.geomspace(40, 12000, self.NBARS * 8)
+        gidx = np.minimum(np.searchsorted(bedges, grid, side="right") - 1, self.NBARS - 1)
+        centers = np.sqrt(bedges[:-1] * bedges[1:])
+        eq = (centers / centers[0]) ** 0.5             # вирівнювання: верхи в музиці тихіші (як eq у cava)
+        gmax = 1e-6
+        bars_s = np.zeros(self.NBARS)
         win_left = 0
         WIN = 3
         prev_lin = np.zeros(nb)
@@ -147,6 +161,11 @@ class Audio(threading.Thread):
             buf = np.roll(buf, -self.HOP); buf[-self.HOP:] = x
             rms = math.sqrt(float(np.mean(x * x)))
             p2 = np.abs(np.fft.rfft(buf * win)) ** 2
+            bbuf = np.roll(bbuf, -self.HOP); bbuf[-self.HOP:] = x
+            bp = np.abs(np.fft.rfft(bbuf * bwin)) ** 2
+            amp = np.sqrt(np.bincount(gidx, np.interp(grid, bfreqs, bp), self.NBARS)) * eq
+            gmax = max(gmax * 0.9994, float(amp.max()), 1e-6)     # автопідсилення (як autosens у cava)
+            bars_s = bars_s * 0.45 + np.clip(amp / gmax * 1.2, 0, 1) ** 0.6 * 0.55
             e = np.log1p(np.array([p2[m].sum() for m in fb]) * 50)
             peak = np.maximum(np.maximum(e, peak * 0.99985), 1e-6)
             norm = np.minimum(1.0, e / peak)
@@ -196,17 +215,18 @@ class Audio(threading.Thread):
                 elif self._off > 2.0:
                     self.active = False
                 self.events.extend(evs)
+                self.bars = bars_s if rms > 0.0005 else bars_s * 0
 
     def snapshot(self):
         with self.lock:
             evs = list(self.events); self.events.clear()
             gap = time.monotonic() - self.last_data
             if gap > 0.5:                     # потік затих (вихід заснув) — це тиша, а не «застигла» музика
-                self.level *= 0.9; self.bass *= 0.9; self.mid *= 0.9; self.treble *= 0.9
+                self.level *= 0.9; self.bass *= 0.9; self.mid *= 0.9; self.treble *= 0.9; self.bars = self.bars * 0.8
                 if gap > 2.5:
                     self.active = False
             return dict(level=self.level, bass=self.bass, mid=self.mid, treble=self.treble,
-                        active=self.active, events=evs)
+                        active=self.active, events=evs, bars=np.array(self.bars))
 
 
 class DemoAudio:
@@ -238,8 +258,12 @@ class DemoAudio:
                 self.hat = h
                 evs.append((time.monotonic(), 10, 0.5, 0.3))                      # хай-хет — справа (далеко)
         ph = (t * 124 / 60) % 1
+        k = np.arange(Audio.NBARS) / Audio.NBARS
+        bars = (0.75 * np.exp(-k * 5) * (1 - ph) ** 2 + 0.35 * np.exp(-((k - 0.45) / 0.12) ** 2) * (1 - (ph * 2 % 1))
+                + 0.22 * (0.5 + 0.5 * np.sin(k * 17 + t * 3)) * (0.4 + 0.6 * (1 - (ph * 4 % 1))))
         return dict(level=0.6 if playing else 0.0, bass=(1 - ph) ** 2 if playing else 0.0, mid=0.5 if playing else 0,
-                    treble=0.4 if playing else 0, active=playing, events=evs)
+                    treble=0.4 if playing else 0, active=playing, events=evs,
+                    bars=np.clip(bars, 0, 1) if playing else np.zeros(Audio.NBARS))
 
 
 # ═════════════ сцена ═════════════
@@ -250,13 +274,13 @@ CLEAR = dict(
     water=(C(196, 160, 210), C(120, 84, 146)), refl=0.5, mist=110, lines=0.24,
     canopy=(C(142, 40, 96), C(214, 92, 150), C(250, 178, 210)), gap=C(70, 28, 56), speck=C(255, 222, 236),
     trunk=C(46, 20, 36), torii=C(226, 46, 44), torii_refl=C(176, 34, 52), blossom=1.0)
-STORM = dict(
-    sky=(C(22, 20, 36), C(48, 44, 70), C(92, 84, 118)), sky_light=10, cloud_soft=12,
-    hill=(C(54, 50, 78), C(38, 34, 58)), mount=(C(92, 86, 124), C(52, 46, 78)),
-    snow=(C(168, 168, 196), C(110, 108, 142)), shore=(C(30, 20, 36), C(14, 10, 20)),
-    water=(C(58, 56, 84), C(22, 20, 36)), refl=0.42, mist=14, lines=0.4,
-    canopy=(C(78, 26, 62), C(130, 56, 98), C(176, 110, 146)), gap=C(30, 14, 28), speck=C(200, 170, 196),
-    trunk=C(24, 12, 22), torii=C(168, 32, 38), torii_refl=C(104, 22, 34), blossom=0.62)
+STORM = dict(                                           # «дощик»: м'яко сіро-бузково, без страшної темряви
+    sky=(C(62, 54, 88), C(116, 104, 146), C(176, 164, 196)), sky_light=22, cloud_soft=20,
+    hill=(C(100, 90, 132), C(78, 68, 108)), mount=(C(150, 140, 186), C(96, 86, 136)),
+    snow=(C(226, 224, 242), C(172, 168, 206)), shore=(C(56, 34, 62), C(30, 18, 36)),
+    water=(C(132, 124, 168), C(70, 60, 102)), refl=0.46, mist=50, lines=0.32,
+    canopy=(C(118, 40, 88), C(186, 84, 136), C(228, 156, 190)), gap=C(54, 24, 48), speck=C(236, 206, 224),
+    trunk=C(36, 16, 30), torii=C(204, 40, 42), torii_refl=C(144, 30, 46), blossom=0.85)
 
 
 class Scene:
@@ -547,7 +571,7 @@ class Scene:
         self.bolts = self.bolts[-6:]
 
     # ── кадр
-    def frame(self, t, dt, wind, st, au):
+    def frame(self, t, dt, wind, st, au, bars=None):
         """st — 0..1 гроза (уже згладжена), au — стан звуку."""
         gw, gh, hzr, rows = self.gw, self.gh, self.hzr, self.rows
         cl, sm = self.clear, self.storm
@@ -561,14 +585,14 @@ class Scene:
             off = int(t * (1.5 + 2.5 * lvl) * self.asp) % (gw * 2)
             idx = (np.arange(gw) + off) % (gw * 2)
             ck = self.cloud[:, idx]
-            thr = 0.72 - 0.6 * st
+            thr = 0.8 - 0.45 * st
             a = smooth(thr, thr + 0.14, ck) * (rows < hzr)[:, None]
             a *= np.where(self.skymask, 1.0, np.where(self.mountmask, 0.75, 0.35))
             lit = self.cloud_lit[:, idx]
             edge = 1 - smooth(thr + 0.05, thr + 0.3, ck)          # краї хмар світліші, серцевина темна
-            ccol = lerp(C(26, 24, 40), C(70, 66, 96), lit) + (edge * 50)[..., None] * C(1, 1, 1.2)
+            ccol = lerp(C(84, 78, 112), C(150, 142, 176), lit) + (edge * 40)[..., None] * C(1, 1, 1.1)
             ccol += (bass * 30 * st) * C(0.8, 0.7, 1.0)          # бас «гуде» в хмарах
-            img = img + (ccol - img) * (a * 0.92)[..., None]
+            img = img + (ccol - img) * (a * 0.7)[..., None]
             self.cloud_alpha = a
         else:
             self.cloud_alpha = None
@@ -581,15 +605,15 @@ class Scene:
             if age > BOLT_LIFE:
                 continue
             alive.append(b)
-            env = b[3] * max(0.0, 1 - age / BOLT_LIFE) * (0.55 + 0.45 * math.cos(age * 38) ** 2)
+            env = b[3] * max(0.0, 1 - age / BOLT_LIFE) ** 1.5          # плавне згасання, без мерехтіння
             self.flash = max(self.flash, env)
         self.bolts = alive
         if self.flash > 0:
             fl = self.flash
             sky = (rows < hzr)[:, None]
-            boost = np.where(sky, 120, 0) * fl
+            boost = np.where(sky, 34, 0) * fl
             if self.cloud_alpha is not None:
-                boost = boost + self.cloud_alpha * 120 * fl
+                boost = boost + self.cloud_alpha * 40 * fl
             img = img + boost[..., None] * C(0.85, 0.85, 1.0)
 
         # вода: брижі (сильніші в грозу й на басі)
@@ -601,7 +625,7 @@ class Scene:
         wrows = rows >= hzr
         img[wrows] = mix(cl["water"], sm["water"])[rows[:, None], cols][wrows]
         if self.flash > 0:                                 # спалах і в воді
-            img[wrows] += self.flash * 70 * C(0.85, 0.85, 1.0)
+            img[wrows] += self.flash * 12 * C(0.85, 0.85, 1.0)
             for b in self.bolts:                           # відображення блискавки
                 env = b[3] * max(0.0, 1 - (t - b[2]) / BOLT_LIFE)
                 refl = [(x + shift[min(gh - 1, int(2 * hzr - y))] , 2 * hzr - y) for x, y in b[0] if 2 * hzr - y < gh]
@@ -615,10 +639,14 @@ class Scene:
         # кола на воді
         self.draw_ripples(img, gl, t)
 
+        # водяні стовпи (стовпчики cava) — у лінію через озеро
+        if bars is not None:
+            self.draw_spouts(img, gl, bars, t)
+
         # самі блискавки — після води: близька б'є у воду просто перед тобою
         for b in self.bolts:
             age = t - b[2]
-            env = b[3] * max(0.0, 1 - age / BOLT_LIFE) * (0.55 + 0.45 * math.cos(age * 38) ** 2)
+            env = b[3] * max(0.0, 1 - age / BOLT_LIFE) ** 1.5          # плавне згасання, без мерехтіння
             col = C(236, 238, 255) * (0.6 + 0.4 * env)
             for path, w in [(b[0], b[5])] + [(br, max(0, b[5] - 1)) for br in b[1]]:
                 self.draw_path(img, gl, path, col, w, glyph=True)
@@ -644,10 +672,10 @@ class Scene:
         blch[cy[ok], cx[ok]] = self.fch[ok]
         gl = np.where(bl & (gl == ""), blch, gl)
         if self.flash > 0:                                 # спалах підсвічує крону
-            img[bl] += self.flash * 40
+            img[bl] += self.flash * 8
 
         # торії — на передньому плані
-        tcol = mix(cl["torii"], sm["torii"]) * (1 + 0.5 * self.flash)
+        tcol = mix(cl["torii"], sm["torii"]) * (1 + 0.1 * self.flash)
         img[self.torii] = np.where(self.torii_dark[self.torii][:, None], [[44, 18, 24]], tcol[None, :])
         img[self.torii & (self.px < self.tcx - 0.1)] *= 0.84
         gl[self.torii] = ""
@@ -729,6 +757,68 @@ class Scene:
                 gsub[ring] = RIPPLE_CH[min(len(RIPPLE_CH) - 1, int(aa * 5))]
         self.ripples = alive
 
+    def draw_spouts(self, img, gl, bars, t):
+        """Водяні стовпи в лінію через озеро — як стовпчики cava: бас ліворуч, верхи праворуч.
+
+        Об'єм: тіньовий лівий бік і світлий правий, вода «біжить» угору, пінна шапка й бризки
+        на верхівці, сплеск біля поверхні, слабке віддзеркалення під стовпом."""
+        gw, gh = self.gw, self.gh
+        n = len(bars)
+        base = int((self.hz + 0.075) * gh)               # лінія стовпів — між горизонтом і торії
+        x0, x1 = 0.1 * gw, 0.9 * gw
+        step = (x1 - x0) / n
+        w = max(1.0, step * 0.62)
+        hmax = 0.46 * gh
+        water = C(196, 222, 246)
+        rng = self.rng
+        for i in range(n):
+            h = float(bars[i]) * hmax
+            if h < 0.6:
+                continue
+            cx = x0 + (i + 0.5) * step
+            top = base - h
+            xa, xb = int(round(cx - w / 2)), int(round(cx + w / 2))
+            ya, yb = max(0, int(top)), base
+            if xb <= xa or yb <= ya:
+                continue
+            X = np.arange(max(0, xa), min(gw, xb + 1))
+            if not len(X):
+                continue
+            u = (X - (cx - w / 2)) / w                     # 0 ліворуч … 1 праворуч
+            shade = 0.72 + 0.5 * np.sin(np.clip(u, 0, 1) * math.pi * 0.85 + 0.25)   # циліндр: тінь і відблиск
+            Y = np.arange(ya, yb)
+            flow = self.tex[(Y[:, None] + int(t * 30)) % gh, X[None, :] % gw]       # вода біжить угору
+            col = water[None, None, :] * (shade[None, :, None] * (0.85 + 0.25 * flow[..., None]))
+            sub = img[ya:yb, X[0]:X[-1] + 1]
+            alpha = 0.72
+            sub[:] = sub * (1 - alpha) + np.clip(col, 0, 255) * alpha
+            g = gl[ya:yb, X[0]:X[-1] + 1]
+            g[:] = np.where(flow > 0.55, "|", np.where(flow > 0.3, "!", "i"))
+            # пінна шапка (ширша) і бризки над нею
+            cw = w * 1.5
+            capX = np.arange(max(0, int(cx - cw / 2)), min(gw, int(cx + cw / 2) + 1))
+            for dy, a_ in ((0, 0.9), (1, 0.6)):
+                yy = int(top) + dy
+                if 0 <= yy < gh and len(capX):
+                    img[yy, capX] = img[yy, capX] * (1 - a_) + C(246, 250, 255) * a_
+                    gl[yy, capX] = "@" if dy == 0 else "o"
+            for _ in range(int(2 + bars[i] * 6)):
+                sx = int(cx + rng.normal(0, cw * 0.6)); sy = int(top - abs(rng.normal(0, 1.5 + h * 0.08)))
+                if 0 <= sx < gw and 0 <= sy < gh:
+                    img[sy, sx] = img[sy, sx] * 0.3 + C(236, 244, 255) * 0.7
+                    gl[sy, sx] = "." if rng.random() < 0.6 else "'"
+            # сплеск біля поверхні й віддзеркалення
+            sw = w * 2.0
+            sX = np.arange(max(0, int(cx - sw / 2)), min(gw, int(cx + sw / 2) + 1))
+            if base < gh and len(sX):
+                img[base, sX] = img[base, sX] * 0.4 + C(232, 240, 252) * 0.6
+                gl[base, sX] = "~"
+            rh = int(min(h * 0.35, gh - base - 1))
+            if rh > 0:
+                rs = img[base + 1:base + 1 + rh, X[0]:X[-1] + 1]
+                fade = np.linspace(0.35, 0.0, rh)[:, None, None]
+                rs[:] = rs * (1 - fade) + water * 0.8 * fade
+
     def draw_path(self, img, gl, pts, col, width, glyph):
         """Ламана лінія (блискавка): клітинки вздовж відрізків, із легким сяйвом навколо."""
         gw, gh = self.gw, self.gh
@@ -801,14 +891,15 @@ class Scene:
 
 # ═════════════ погода: музика → гроза ═════════════
 class Weather:
-    """Плавний перехід: гроза набирає силу ~4 с після початку музики і відходить ~6 с після тиші.
+    """Плавний перехід: дощ набирає силу ~4 с після початку музики і відходить ~6 с після тиші.
 
-    Звук — це лише блискавки, розкладені як стовпчики cava: низькі частоти (бочка) — ліворуч,
-    середні (снейр) — посередині, високі (хай-хети) — праворуч; той самий звук б'є в те саме місце
-    (форма щоразу нова). Розмір блискавки = висота стовпчика: тихо — далека й маленька, гучно — близька й велика.
-    Кола на воді від звуку не залежать: просто краплі й сплески (у грозу — частіше).
+    Музика — це водяні стовпи в лінію через озеро, точнісінько як стовпчики cava (бас ліворуч,
+    верхи праворуч, висота = гучність смуги, падають із «гравітацією»). Біти (бочка/бас) —
+    блискавки; на біт усі стовпи ще й підстрибують. Кола на воді — просто краплі й сплески.
     """
     BANDS = Audio.BANDS
+    BEAT_BANDS = 4                     # біти шукаємо в нижніх смугах (≈50–300 Гц: бочка, бас)
+    BEAT_SPOTS = [0.36, 0.5, 0.62, 0.44]                # де б'є блискавка для кожної «бочки» (стало)
 
     def __init__(self):
         self.s = 0.0
@@ -816,35 +907,36 @@ class Weather:
         self.last_bolt = -10.0
         self.rng = np.random.default_rng()
         r = np.random.default_rng(12)
-        # для кожної смуги — стале місце: звідки (x у небі) і куди б'є (x)
-        self.spots = []
-        for i in range(self.BANDS):
-            x = 0.12 + 0.76 * (i + 0.5) / self.BANDS
-            self.spots.append([None, x, (x + r.uniform(-0.035, 0.035), 0.0), 0])
-        self.usage = np.zeros(self.BANDS)              # як часто смуга спрацьовувала останні секунди
+        self.spots = [[None, x, (x + r.uniform(-0.03, 0.03), 0.0), 0] for x in self.BEAT_SPOTS]
+        self.bars = np.zeros(Audio.NBARS)
+        self.vel = np.zeros(Audio.NBARS)
+        self.kick = 0.0                # стрибок усіх стовпів на біт (згасає)
+        self.bars_out = self.bars
 
     def update(self, dt, au, scene, t):
         target = 1.0 if (au["active"] if self.force is None else self.force) else 0.0
         rate = 1 / 4.0 if target > self.s else 1 / 6.0
         self.s += max(-rate * dt, min(rate * dt, target - self.s))
-        st = self.s * self.s * (3 - 2 * self.s)          # плавний початок і кінець
-        # кола на воді — просто так: зрідка в ясну погоду, часто в грозу
-        if self.rng.random() < (0.35 + 4.0 * st) * dt:
-            scene.add_ripple(t, self.rng.uniform(0.15, 0.55) * (0.6 + 0.4 * st))
-        self.usage *= 0.5 ** (dt / 3.0)                # «пам'ять» ~3 с
-        if st < 0.5:                                   # блискавки — коли гроза вже набрала силу
-            return st
+        st = self.s * self.s * (3 - 2 * self.s)
+        # кола на воді — просто так: зрідка в ясну погоду, частіше в дощ
+        if self.rng.random() < (0.35 + 3.0 * st) * dt:
+            scene.add_ripple(t, self.rng.uniform(0.15, 0.5) * (0.6 + 0.4 * st))
+        # біти
         for _, band, strength, amp in au["events"]:
-            # той самий звук інколи потрапляє в сусідню смугу — притягуємо до тієї, що спрацьовувала частіше
-            nb_ = [b for b in (band - 1, band + 1) if 0 <= b < self.BANDS]
-            top = max(nb_, key=lambda b: self.usage[b]) if nb_ else band
-            if self.usage[top] > 1.5 * self.usage[band] + 0.5:
-                band = top
-            self.usage[band] += 1
-            if t - self.last_bolt > 0.03:
+            if band >= self.BEAT_BANDS:
+                continue
+            self.kick = max(self.kick, 0.5 + 0.5 * strength)
+            if st > 0.5 and t - self.last_bolt > 0.1:
                 self.last_bolt = t
-                size = (0.75 * amp + 0.25 * strength) * (0.6 + 0.4 * st)
-                scene.add_bolt(t, size, self.spots[band])
+                scene.add_bolt(t, (0.5 * amp + 0.5 * strength) * (0.6 + 0.4 * st), self.spots[band])
+        # стовпи: вгору — миттєво, вниз — з прискоренням (як gravity у cava)
+        tgt = au.get("bars", self.bars)
+        up = tgt > self.bars
+        self.bars = np.where(up, tgt, self.bars)
+        self.vel = np.where(up, 0.0, self.vel + 4.5 * dt)
+        self.bars = np.where(up, self.bars, np.maximum(tgt, self.bars - self.vel * dt))
+        self.kick *= 0.5 ** (dt / 0.12)
+        self.bars_out = np.clip(self.bars + self.kick * 0.22 * (0.4 + 0.6 * self.bars), 0, 1)
         return st
 
 
@@ -910,9 +1002,9 @@ class Renderer:
         flat = cells.reshape(len(rows), -1)
         return "".join(f"\x1b[{r + 1};1H" + "".join(flat[i].tolist()) for i, r in enumerate(rows.tolist())) + "\x1b[0m"
 
-    def render(self, t, dt, wind, st, au):
+    def render(self, t, dt, wind, st, au, bars=None):
         sc = self.scene
-        img, gl = sc.frame(t, dt, wind, st, au)
+        img, gl = sc.frame(t, dt, wind, st, au, bars)
         if self.blocks:
             q = self.q4(img)
             n = q.shape[0] // 2
@@ -961,7 +1053,7 @@ def main():
         audio = Audio(a.source)
     if audio:
         audio.start()
-    silent = dict(level=0.0, bass=0.0, mid=0.0, treble=0.0, active=False, events=[])
+    silent = dict(level=0.0, bass=0.0, mid=0.0, treble=0.0, active=False, events=[], bars=np.zeros(Audio.NBARS))
 
     out = sys.stdout
     tty_in = sys.stdin.isatty()
@@ -990,7 +1082,7 @@ def main():
             if not paused:
                 t = now - start
                 st = W.update(dt, au, R.scene, t)
-                out.write("\x1b[?2026h" + R.render(t, dt, wind, st, au) + "\x1b[?2026l")
+                out.write("\x1b[?2026h" + R.render(t, dt, wind, st, au, W.bars_out) + "\x1b[?2026l")
                 out.flush()
             n += 1
             if a.frames and n >= a.frames:
